@@ -1,0 +1,207 @@
+// What is kept on the server: undo log and "added by this extension" registry (extension settings),
+// last results (one small JSON file per book), and saving keyword changes to a book.
+import { MAX_UNDO } from './constants.js';
+import { ctx, detectLang, getSettings, norm, save } from './core.js';
+
+// ---------- undo log + registry ----------
+function pushUndo(rec) {
+    const s = getSettings();
+    s.undoLog.unshift(rec);
+    s.undoLog.splice(MAX_UNDO);
+    save();
+}
+const peekUndo = () => getSettings().undoLog[0] ?? null;
+function popUndo() { getSettings().undoLog.shift(); save(); }
+
+/** words: {uid: {field: [w]}}; langOf(uid, field, word) → lang code when adding */
+function regAdd(book, words, langOf) {
+    const s = getSettings();
+    const b = (s.addedReg[book] ??= {});
+    for (const [uid, fields] of Object.entries(words || {})) {
+        for (const [f, list] of Object.entries(fields)) {
+            const m = (b[`${uid}:${f}`] ??= {});
+            for (const w of list) m[w] = langOf(uid, f, w);
+        }
+    }
+    save();
+}
+function regRemove(book, words) {
+    const b = getSettings().addedReg[book];
+    if (!b) return;
+    for (const [uid, fields] of Object.entries(words || {})) {
+        for (const [f, list] of Object.entries(fields)) {
+            const m = b[`${uid}:${f}`];
+            if (!m) continue;
+            for (const w of list) delete m[w];
+            if (!Object.keys(m).length) delete b[`${uid}:${f}`];
+        }
+    }
+    save();
+}
+/** {word: lang} of keywords this extension added to one entry field */
+export const regGet = (book, uid, f) => getSettings().addedReg[book]?.[`${uid}:${f}`] ?? {};
+
+/** One-time import of the old browser-only storage (1.0.0–1.0.4). */
+export async function migrateFromBrowser() {
+    const s = getSettings();
+    if (s.migratedLF) return;
+    try {
+        const lf = SillyTavern.libs?.localforage ?? window.localforage;
+        if (lf) {
+            const oldUndo = (await lf.getItem('wikt_undo_v1')) || [];
+            for (const r of oldUndo.reverse()) {
+                s.undoLog.unshift(r.kind === 'remove' ? { time: r.time, book: r.book, removed: r.removed } : { time: r.time, book: r.book, added: r.added });
+            }
+            s.undoLog.sort((a, b) => b.time - a.time).splice(MAX_UNDO);
+            const oldReg = (await lf.getItem('wikt_added_v1')) || {};
+            for (const [book, fields] of Object.entries(oldReg)) {
+                const b = (s.addedReg[book] ??= {});
+                for (const [k, list] of Object.entries(fields)) {
+                    const m = (b[k] ??= {});
+                    for (const w of list || []) m[w] ??= detectLang(w);
+                }
+            }
+        }
+    } catch (e) { console.warn('[WIKT] migration skipped', e); }
+    s.migratedLF = true;
+    save();
+}
+
+// ---------- last results cache: one small JSON file per book in the user's ST files folder ----------
+// (server-side so it survives reloads/devices; kept out of settings.json so settings stay small)
+function hashName(str) {
+    let h = 0x811c9dc5;
+    for (const ch of String(str)) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(16).padStart(8, '0');
+}
+const cacheFile = (book) => `wikt-cache-${hashName(book)}.json`;
+function toBase64Utf8(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+export async function loadCache(book) {
+    try {
+        const res = await fetch(`/user/files/${cacheFile(book)}`, { cache: 'no-store' });
+        if (!res.ok) return {};
+        const data = await res.json();
+        return data && data.book === book ? data : {};
+    } catch { return {}; }
+}
+/** Saves the book's last results, or deletes the file when there are none. */
+export async function writeCache(book, cache) {
+    const c = ctx();
+    try {
+        if (!cache.translate && !cache.diag) {
+            await fetch('/api/files/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ path: `user/files/${cacheFile(book)}` }) });
+            return;
+        }
+        await fetch('/api/files/upload', {
+            method: 'POST', headers: c.getRequestHeaders(),
+            body: JSON.stringify({ name: cacheFile(book), data: toBase64Utf8(JSON.stringify({ ...cache, book })) }),
+        });
+    } catch (e) { console.warn('[WIKT] cache save failed', e); }
+}
+const cacheTimers = new Map();
+export function writeCacheSoon(book, cache) {
+    clearTimeout(cacheTimers.get(book));
+    cacheTimers.set(book, setTimeout(() => { cacheTimers.delete(book); writeCache(book, cache); }, 1200));
+}
+
+// ---------- background job (one at a time, keeps running after the popup closes) ----------
+export let currentJob = null; // { book, kind, text, cancel, done, popupOpen }
+export const jobRunning = () => !!currentJob && !currentJob.done;
+export function startJob(book, kind) {
+    currentJob = { book, kind, text: '', cancel: false, done: false, popupOpen: true };
+    return currentJob;
+}
+
+// ---------- saving keyword changes ----------
+function syncOriginal(data, uid, field, value) {
+    const oKey = field === 'key' ? 'keys' : 'secondary_keys';
+    const o = data.originalData?.entries?.find?.((x) => x.uid == uid);
+    if (o) o[oKey] = [...value];
+}
+
+async function saveBook(book, data) {
+    const c = ctx();
+    await c.saveWorldInfo(book, data, true);
+    c.reloadWorldInfoEditor?.(book);
+}
+
+/**
+ * Applies keyword additions/removals to a book in one go and records one undo step.
+ * ops: [{uid, f, op:'add'|'remove', k, lang?}]. Never leaves an entry without primary keywords.
+ */
+export async function applyOps(book, ops) {
+    const c = ctx();
+    const data = await c.loadWorldInfo(book); // fresh copy in case the editor changed it
+    if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
+    const rec = { time: Date.now(), book, added: {}, removed: {} };
+    const langs = new Map();
+    let added = 0, removed = 0, kept = 0;
+    const groups = new Map();
+    for (const o of ops) {
+        const key = `${o.uid}\0${o.f}`;
+        if (!groups.has(key)) groups.set(key, { uid: o.uid, f: o.f, add: [], del: new Set() });
+        const g = groups.get(key);
+        if (o.op === 'add') { g.add.push(o.k); langs.set(`${o.uid}\0${o.f}\0${o.k}`, o.lang || detectLang(o.k)); } else g.del.add(o.k);
+    }
+    for (const { uid, f, add, del } of groups.values()) {
+        const e = data.entries[uid];
+        if (!e) continue;
+        if (!Array.isArray(e[f])) e[f] = [];
+        let next = e[f].filter((k) => !del.has(k));
+        const seen = new Set(next.map(norm));
+        const addNow = [];
+        for (const k of add) { const n = norm(k); if (!n || seen.has(n)) continue; seen.add(n); addNow.push(k); }
+        next = next.concat(addNow);
+        if (f === 'key' && next.length === 0) { kept += del.size; continue; }
+        const gone = e[f].filter((k) => del.has(k));
+        if (!gone.length && !addNow.length) continue;
+        e[f] = next;
+        syncOriginal(data, uid, f, e[f]);
+        if (gone.length) { (rec.removed[uid] ??= {})[f] = gone; removed += gone.length; }
+        if (addNow.length) { (rec.added[uid] ??= {})[f] = addNow; added += addNow.length; }
+    }
+    if (added || removed) {
+        await saveBook(book, data);
+        pushUndo(rec);
+        regAdd(book, rec.added, (uid, f, w) => langs.get(`${uid}\0${f}\0${w}`) || detectLang(w));
+    }
+    return { data, added, removed, kept, entries: new Set([...Object.keys(rec.added), ...Object.keys(rec.removed)]).size };
+}
+
+/** Reverts the latest undo step (removes what it added, puts back what it removed). */
+export async function undoLast() {
+    const c = ctx();
+    const rec = peekUndo();
+    if (!rec) { toastr.info('되돌릴 기록이 없어요.'); return null; }
+    const count = (w) => Object.values(w || {}).reduce((a, x) => a + Object.values(x).reduce((b, y) => b + y.length, 0), 0);
+    const nAdd = count(rec.added), nDel = count(rec.removed);
+    const parts = [nAdd ? `추가한 키워드 ${nAdd}개 지우기` : null, nDel ? `삭제한 키워드 ${nDel}개 다시 넣기` : null].filter(Boolean).join(', ');
+    const ok = await c.Popup.show.confirm('되돌리기', `[${rec.book}] ${new Date(rec.time).toLocaleString()} 작업을 되돌려요: ${parts}. (그 뒤에 직접 바꾼 키워드는 그대로 둬요)`);
+    if (!ok) return null;
+    const data = await c.loadWorldInfo(rec.book);
+    if (!data?.entries) { toastr.error(`로어북 "${rec.book}"을 찾지 못했어요. 이 기록은 건너뛸게요.`); popUndo(); return null; }
+    const uids = new Set([...Object.keys(rec.added || {}), ...Object.keys(rec.removed || {})]);
+    for (const uid of uids) {
+        const e = data.entries[uid];
+        if (!e) continue;
+        const fields = new Set([...Object.keys(rec.added?.[uid] || {}), ...Object.keys(rec.removed?.[uid] || {})]);
+        for (const f of fields) {
+            if (!Array.isArray(e[f])) e[f] = [];
+            const del = new Set(rec.added?.[uid]?.[f] || []);
+            e[f] = e[f].filter((k) => !del.has(k));
+            const seen = new Set(e[f].map(norm));
+            for (const k of rec.removed?.[uid]?.[f] || []) if (!seen.has(norm(k))) { e[f].push(k); seen.add(norm(k)); }
+            syncOriginal(data, uid, f, e[f]);
+        }
+    }
+    await saveBook(rec.book, data);
+    popUndo();
+    regRemove(rec.book, rec.added);
+    toastr.success(`되돌렸어요. (${parts})`, rec.book);
+    return { book: rec.book, data };
+}

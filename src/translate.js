@@ -1,0 +1,362 @@
+// Translation: free translators (Google/Bing via ST server), AI requests and prompts,
+// links between entries, and the checks shown on results.
+import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
+import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, sleep, speed } from './core.js';
+
+// ---------- free translation (Google / Bing via ST server) ----------
+async function freeTranslateOne(provider, text, lang) {
+    const res = await fetch(`/api/translate/${provider}`, {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        body: JSON.stringify({ text, lang }),
+    });
+    if (!res.ok) throw new Error(`${provider === 'bing' ? 'Bing' : 'Google'} 번역 실패 (HTTP ${res.status}) — 너무 빨리 보냈을 수 있어요. 설정 탭에서 딜레이를 늘려 보세요.`);
+    return await res.text();
+}
+
+/**
+ * Translates many short texts with few requests: newline-joined batches, per-item fallback only when
+ * the line count doesn't match. Waits between requests; on an error waits longer and retries once,
+ * then gives up (no hammering). Writes into `out` (Map text → [result]) so partial results survive.
+ */
+export async function freeTranslate(provider, texts, lang, progress, isCancelled, out = new Map()) {
+    const batch = speed('freeBatch');
+    const delay = speed('freeDelay');
+    const chunks = [];
+    let cur = [], len = 0;
+    for (const t of texts) {
+        if (cur.length && (len + t.length > 1500 || cur.length >= batch)) { chunks.push(cur); cur = []; len = 0; }
+        cur.push(t); len += t.length + 1;
+    }
+    if (cur.length) chunks.push(cur);
+
+    let first = true;
+    const call = async (text) => {
+        if (!first) await sleep(delay);
+        first = false;
+        try {
+            return await freeTranslateOne(provider, text, lang);
+        } catch (e) {
+            console.warn('[WIKT] request failed, retrying once', e);
+            await sleep(Math.max(3000, delay * 4));
+            if (isCancelled()) throw e;
+            return await freeTranslateOne(provider, text, lang);
+        }
+    };
+
+    for (const chunk of chunks) {
+        if (isCancelled()) break;
+        if (chunk.length === 1) {
+            out.set(chunk[0], [await call(chunk[0])]);
+        } else {
+            const lines = (await call(chunk.join('\n'))).split(/\r?\n/).filter((l) => l.trim() !== '');
+            if (lines.length === chunk.length) {
+                chunk.forEach((t, i) => out.set(t, [lines[i]]));
+            } else {
+                for (const t of chunk) {
+                    if (isCancelled()) break;
+                    out.set(t, [await call(t)]);
+                }
+            }
+        }
+        progress(chunk.length);
+    }
+    return out;
+}
+
+/** need: Map(lang → Map(text → entry)); fills out: Map(`${lang}\0${text}` → string[]) */
+export async function freeTranslateNeed(provider, need, progress, isCancelled, out = new Map()) {
+    for (const [l, m] of need) {
+        const texts = [...m.keys()];
+        if (!texts.length || isCancelled()) continue;
+        const part = new Map();
+        try {
+            await freeTranslate(provider, texts, l, progress, isCancelled, part);
+        } finally {
+            for (const [t, v] of part) out.set(`${l}\0${t}`, v);
+        }
+    }
+    return out;
+}
+
+// ---------- AI ----------
+export function getProfiles() {
+    try {
+        return ctx().ConnectionManagerRequestService?.getSupportedProfiles?.() ?? [];
+    } catch {
+        return []; // Connection Manager disabled
+    }
+}
+
+/** Sends one request to the chosen connection profile, or the current connection when none is set. */
+async function callAI(userPrompt, maxTokens, system = AI_SYSTEM) {
+    const s = getSettings();
+    const c = ctx();
+    if (s.aiProfile) {
+        const profile = getProfiles().find((p) => p.id === s.aiProfile);
+        if (!profile) throw new Error('선택한 연결 프로필을 찾지 못했어요. 설정 탭에서 프로필을 다시 골라 주세요.');
+        const res = await c.ConnectionManagerRequestService.sendRequest(
+            s.aiProfile,
+            [{ role: 'system', content: system }, { role: 'user', content: userPrompt }],
+            maxTokens,
+            { stream: false, extractData: true, includePreset: true, includeInstruct: true },
+        );
+        return typeof res === 'string' ? res : String(res?.content ?? '');
+    }
+    return String(await c.generateRaw({ prompt: userPrompt, systemPrompt: system, responseLength: maxTokens }) ?? '');
+}
+
+function parseJsonLoose(s) {
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('AI 응답에서 JSON을 찾지 못했어요');
+    return JSON.parse(s.slice(a, b + 1));
+}
+
+export async function callAIJson(prompt, maxTokens, system) {
+    const raw = await callAI(prompt, maxTokens, system);
+    try { return parseJsonLoose(raw); } catch (e) {
+        console.warn('[WIKT] AI raw output:', raw);
+        throw e;
+    }
+}
+
+/** Entry content sent with AI translation, per the "보낼 정보" choice ('' for keywords only). */
+function entryContext(e) {
+    const s = getSettings();
+    const text = entryText(e);
+    if (!text || s.aiContext === 'keywords') return '';
+    if (s.aiContext === 'snippet') return text.slice(0, clampInt(s.contentChars, 50, 5000, 300));
+    // full: cap so a single giant entry still fits into one request
+    const cap = Math.max(1000, speed('aiChunkChars') - 2000);
+    return text.length > cap ? `${text.slice(0, cap)} …(이하 생략)` : text;
+}
+
+// ---------- links between entries ----------
+const byIndeg = (link, uidOf) => (a, b) => (link.indeg.get(String(uidOf(b))) || 0) - (link.indeg.get(String(uidOf(a))) || 0);
+const plainKeys = (e) => (e.key || []).filter((k) => !isRegexKey(k));
+
+/**
+ * Entry relations for "연결 고려": entry A links to B when one of B's keywords appears in A's title/content.
+ * Also builds a compact overview of the whole book and keeps translations decided so far,
+ * so later requests stay consistent with earlier ones (화산파 → 华山派 before 청명 "화산파의 제자").
+ */
+export function makeLinkContext(entries) {
+    const s = getSettings();
+    const byUid = new Map(entries.map((e) => [String(e.uid), e]));
+    const keyIndex = [];
+    for (const e of entries) {
+        for (const k of plainKeys(e)) {
+            const n = norm(k);
+            if (n.length >= 2) keyIndex.push({ uid: String(e.uid), n });
+        }
+    }
+    const links = new Map();
+    const indeg = new Map();
+    for (const e of entries) {
+        const hay = norm(`${e.comment || ''}\n${e.content || ''}`);
+        const set = new Set();
+        for (const { uid, n } of keyIndex) if (uid !== String(e.uid) && hay.includes(n)) set.add(uid);
+        links.set(String(e.uid), set);
+        for (const u of set) indeg.set(u, (indeg.get(u) || 0) + 1);
+    }
+    const link = { byUid, links, indeg, overview: '', decided: new Map() /* keyword → Map(lang → [t]) */ };
+    const cap = clampInt(s.overviewChars, 500, 50000, 4000);
+    let overview = '';
+    for (const e of [...entries].sort(byIndeg(link, (x) => x.uid))) {
+        const keys = plainKeys(e);
+        if (!keys.length) continue;
+        const line = `- ${entryTitle(e).slice(0, 40)}: ${keys.join(', ')}\n`;
+        if (overview.length + line.length > cap) { overview += '- …(이하 생략)\n'; break; }
+        overview += line;
+    }
+    link.overview = overview.trim();
+    return link;
+}
+
+/** Related-entry lines for one entry: what it mentions, with translations already decided. */
+function relatedLines(entry, link, langs) {
+    const out = [];
+    for (const uid of [...(link.links.get(String(entry.uid)) || [])].slice(0, 8)) {
+        const re = link.byUid.get(uid);
+        if (!re) continue;
+        const keys = plainKeys(re);
+        const dec = [];
+        for (const l of langs) {
+            const ts = [...new Set(keys.flatMap((k) => link.decided.get(k)?.get(l) || []))];
+            if (ts.length) dec.push(`${l}: ${ts.join(', ')}`);
+        }
+        out.push(`  · ${entryTitle(re).slice(0, 40)} [${keys.join(', ')}]${dec.length ? ` → ${dec.join(' / ')}` : ''}`);
+    }
+    return out;
+}
+
+/** Every proposed keyword of result rows ({adds: {field: [a]}}). */
+export function* eachAdd(rows) {
+    for (const r of rows) for (const adds of Object.values(r.adds)) yield* adds;
+}
+
+/**
+ * Consistency check across the whole result (free): when a keyword contains another one
+ * (화산파 ⊃ 화산), the longer one's translation should contain the shorter one's (华山派 ⊃ 华山).
+ * Both sides get flagged, since either could be the wrong one.
+ */
+export function markInconsistent(rows, results, langs) {
+    const list = [...new Set([...eachAdd(rows)].map((a) => a.src))].filter((x) => norm(x).length >= 2);
+    const tr = (src, l) => (results.get(`${l}\0${src}`) || []).map(cleanResult).filter(Boolean);
+    const issues = new Map(); // `${src}\0${lang}` → [messages]
+    const add = (src, l, msg) => { const k = `${src}\0${l}`; if (!issues.has(k)) issues.set(k, []); issues.get(k).push(msg); };
+    for (const long of list) {
+        for (const short of list) {
+            if (short === long || !norm(long).includes(norm(short)) || scriptOf(short) !== scriptOf(long)) continue;
+            for (const l of langs) {
+                const tl = tr(long, l), ts = tr(short, l);
+                if (!tl.length || !ts.length) continue;
+                if (tl.some((x) => ts.some((y) => norm(x).includes(norm(y))))) continue;
+                add(long, l, `"${short}" → ${ts.join('/')} 와 안 맞아요`);
+                add(short, l, `"${long}" → ${tl.join('/')} 와 안 맞아요`);
+            }
+        }
+    }
+    for (const a of eachAdd(rows)) {
+        const msgs = issues.get(`${a.src}\0${a.lang}`);
+        a.mismatch = msgs ? msgs.slice(0, 2).join(', ') : undefined;
+    }
+}
+
+export const backOk = (a) => a.back != null && normLoose(a.back) === normLoose(a.src);
+export const cmpOk = (a) => a.alt != null && a.alt.some((x) => norm(x) === norm(a.t));
+// Cross-check beats back-translation: if both methods agree, a mismatching back-translation
+// (e.g. romanized names like Cheongmyeong → 清明 → Qingming) is not a warning.
+export function isSuspicious(a) {
+    if (a.alias) return false; // written as-is in the entry content
+    if (a.mismatch && a.orig == null) return true; // compound/short keyword translations disagree
+    if (a.alt != null) return !cmpOk(a);
+    if (a.orig != null) return false;
+    if (a.unsure) return true;
+    return a.back != null && !backOk(a);
+}
+
+/** Groups need-map keywords by entry and splits them into request-sized chunks (by keyword count and size). */
+export function buildAIChunks(need, link = null) {
+    const limit = speed('aiBatch');
+    const maxChars = speed('aiChunkChars');
+    const byText = new Map(); // text → entry (first one wins)
+    for (const m of need.values()) for (const [t, e] of m) if (!byText.has(t)) byText.set(t, e);
+    const groups = new Map(); // uid → {entry, texts}
+    for (const [t, e] of byText) {
+        if (!groups.has(e.uid)) groups.set(e.uid, { entry: e, texts: [] });
+        groups.get(e.uid).texts.push(t);
+    }
+    const chunks = [];
+    let cur = [], n = 0, size = 0;
+    // with links: translate the most-referenced entries first, so others can reuse their translations
+    const ordered = [...groups.values()];
+    if (link) ordered.sort(byIndeg(link, (g) => g.entry.uid));
+    const budget = link ? Math.max(2000, maxChars - link.overview.length) : maxChars;
+    for (const g of ordered) {
+        const ctxSize = entryContext(g.entry).length + 200 + (link ? 120 * Math.min(8, link.links.get(String(g.entry.uid))?.size || 0) : 0);
+        // keep an entry's keywords together, but never let one huge entry blow past the limit
+        for (let i = 0; i < g.texts.length; i += limit) {
+            const piece = { entry: g.entry, texts: g.texts.slice(i, i + limit) };
+            const pieceSize = ctxSize + piece.texts.join('').length + piece.texts.length * 6;
+            if (cur.length && (n + piece.texts.length > limit || size + pieceSize > budget)) { chunks.push(cur); cur = []; n = 0; size = 0; }
+            cur.push(piece); n += piece.texts.length; size += pieceSize;
+        }
+    }
+    if (cur.length) chunks.push(cur);
+    return chunks;
+}
+
+export function buildAIPrompt(groups, langs, link = null) {
+    const s = getSettings();
+    const langDesc = langs.map((l) => `"${l}" (${langEn(l)})`).join(', ');
+    const lines = [];
+    const order = [];
+    for (const g of groups) {
+        lines.push('', `[Entry] ${entryTitle(g.entry).slice(0, 60)}`);
+        const others = (g.entry.key || []).concat(g.entry.keysecondary || []).filter((k) => !isRegexKey(k));
+        if (others.length > 1) lines.push(`All keywords of this entry: ${others.join(', ')}`);
+        if (link) {
+            const rel = relatedLines(g.entry, link, langs);
+            if (rel.length) lines.push('Related entries (mentioned by this entry):', ...rel);
+        }
+        const content = entryContext(g.entry);
+        if (content) lines.push(`Content: ${content}`);
+        for (const t of g.texts) { order.push(t); lines.push(`${order.length}. ${t}`); }
+    }
+    const linkPart = link ? [
+        '',
+        'These entries belong to one connected lorebook. Use the overview and related entries to understand relationships, and keep shared parts consistent: if a related entry already has a translation (shown after →), reuse it inside compound names (e.g. 화산 → 华山 means 화산파 → 华山派, not 火山派).',
+        '',
+        'Lorebook overview (entry: keywords):',
+        link.overview,
+    ] : [];
+    const prompt = [
+        `Target languages: ${langDesc}.`,
+        '',
+        (s.aiRules || DEFAULT_RULES).trim(),
+        s.aiHint ? `\n세계관 메모: ${s.aiHint}` : '',
+        ...linkPart,
+        '',
+        'Return ONLY a JSON object, no commentary. Keys are the numbers of the keywords below; each value maps target language codes to arrays of strings, plus optional "unsure": true, like {"1": {"zh-CN": ["..."]}, "2": {"zh-CN": ["...", "..."], "unsure": true}}.',
+        ...lines,
+    ].join('\n');
+    return { prompt, order };
+}
+
+/** need: Map(lang → Map(text → entry)); fills out: Map(`${lang}\0${text}` → string[]) */
+export async function aiTranslateNeed(need, progress, isCancelled, out = new Map(), link = null) {
+    const delay = speed('aiDelay');
+    const langs = [...need.keys()].filter((l) => need.get(l).size);
+    const chunks = buildAIChunks(need, link);
+    for (let i = 0; i < chunks.length; i++) {
+        if (isCancelled()) break;
+        if (i > 0) await sleep(delay);
+        const { prompt, order } = buildAIPrompt(chunks[i], langs, link);
+        const json = await callAIJson(prompt, Math.min(8000, 400 + order.length * langs.length * 40));
+        order.forEach((t, j) => {
+            const row = json[String(j + 1)];
+            if (!row || typeof row !== 'object') return;
+            if (row.unsure === true || row.unsure === 'true') out.set(`?\0${t}`, true); // AI wasn't sure about this keyword
+            for (const l of langs) {
+                if (!need.get(l).has(t)) continue;
+                const v = row[l];
+                const arr = (Array.isArray(v) ? v : (v ? [v] : [])).map(String);
+                out.set(`${l}\0${t}`, arr);
+                if (link && arr.length) {
+                    const m = link.decided.get(t) ?? new Map();
+                    m.set(l, arr.map(cleanResult).filter(Boolean));
+                    link.decided.set(t, m);
+                }
+            }
+        });
+        progress(order.length);
+    }
+    return out;
+}
+
+/** Plain list translation by AI (used for back-translation). Returns Map(text → result). */
+export async function aiTranslateList(texts, lang, progress, isCancelled, out = new Map()) {
+    const s = getSettings();
+    const limit = speed('aiBatch');
+    const delay = speed('aiDelay');
+    for (let i = 0; i < texts.length; i += limit) {
+        if (isCancelled()) break;
+        if (i > 0) await sleep(delay);
+        const part = texts.slice(i, i + limit);
+        const prompt = [
+            `Translate each item literally into ${langEn(lang)} ("${lang}"). This is a back-translation check: give the plain meaning/reading a native speaker would understand, do not guess what the original was.`,
+            s.aiHint ? `세계관 메모: ${s.aiHint}` : '',
+            'Return ONLY a JSON object like {"1": "...", "2": "..."}.',
+            '',
+            ...part.map((t, j) => `${j + 1}. ${t}`),
+        ].filter((x) => x !== '').join('\n');
+        const json = await callAIJson(prompt, Math.min(4000, 200 + part.length * 30));
+        part.forEach((t, j) => {
+            const v = json[String(j + 1)];
+            if (v != null) out.set(t, String(Array.isArray(v) ? v[0] : v));
+        });
+        progress(part.length);
+    }
+    return out;
+}

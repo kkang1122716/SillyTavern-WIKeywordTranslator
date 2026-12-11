@@ -1,0 +1,181 @@
+// Step 5 of the translate tab: result cards with their checks, editing, and applying.
+import { langLabel } from '../constants.js';
+import { detectLang, el, entryText, isRegexKey, markTerms, splitInput } from '../core.js';
+import { backOk, cmpOk, isSuspicious } from '../translate.js';
+import { step } from './controls.js';
+
+export function buildResults(ui) {
+    const { s, state } = ui;
+    const preview = el('div', { class: 'wikt-preview' });
+    const applyBtn = el('div', { class: 'menu_button menu_button_icon wikt-apply wikt-primary', style: 'display:none' }, el('i', { class: 'fa-solid fa-check' }), el('span', { text: '체크한 항목 적용' }));
+    const clearTransBtn = el('div', { class: 'menu_button menu_button_icon', style: 'display:none', title: '저장된 번역 결과(미리보기)를 지워요. 로어북은 안 바뀌어요.' }, el('i', { class: 'fa-solid fa-eraser' }), el('span', { text: '결과 지우기' }));
+    ui.busyButtons.push(applyBtn, clearTransBtn);
+
+    // result filter: all / only the ones that need a look
+    const filterAll = el('input', { type: 'radio', name: 'wikt_rfilter', value: 'all', checked: true });
+    const filterWarn = el('input', { type: 'radio', name: 'wikt_rfilter', value: 'warn' });
+    const filterAllText = el('span', { text: '전체' });
+    const filterWarnText = el('span', { text: '확인 필요만' });
+    const applyFilter = () => preview.classList.toggle('wikt-only-warn', filterWarn.checked);
+    filterAll.addEventListener('change', applyFilter);
+    filterWarn.addEventListener('change', applyFilter);
+    function updateResultCounts() {
+        const warn = preview.querySelectorAll('.wikt-item.has-warn').length;
+        filterAllText.textContent = `전체 ${state.rows.length}`;
+        filterWarnText.textContent = `확인 필요 ${warn}`;
+    }
+    const resultsSec = el('div', { class: 'wikt-results', style: 'display:none' },
+        step(5, '결과 확인',
+            el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': '결과 보기' },
+                el('label', {}, filterAll, filterAllText), el('label', {}, filterWarn, filterWarnText)),
+            preview),
+        el('div', { class: 'wikt-bar' }, clearTransBtn, applyBtn));
+    ui.resultsSec = resultsSec;
+
+    function replaceInInput(inp, from, to) {
+        const parts = splitInput(inp.value).map((x) => (x === from ? to : x));
+        inp.value = [...new Set(parts)].join(', ');
+    }
+
+    function renderChecks(adds, inp, onChange) {
+        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.alias);
+        if (!anyCheck) return null;
+        const box = el('div', { class: 'wikt-checks' });
+        const refreshWarn = () => { box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious)); updateResultCounts(); };
+        // swap to an alternative, remembering the first original so it can always be restored
+        const swapTo = (a, chip, to) => {
+            if (a.orig == null) a.orig = a.t;
+            replaceInInput(inp, a.t, to);
+            a.t = to;
+            if (a.t === a.orig) delete a.orig;
+            chip.replaceWith(makeChip(a));
+            refreshWarn();
+            onChange();
+        };
+        const swapBtn = (text, onclick) => el('span', { class: 'menu_button wikt-swap', text, onclick });
+        const makeChip = (a) => {
+            const bad = isSuspicious(a);
+            const meta = [el('span', { class: 'wikt-src', text: a.alias ? `← 본문에 적힌 ${a.alias}` : `← ${a.src}` })];
+            const acts = [];
+            if (a.hits != null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
+            if (a.unsure && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: 'AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
+            if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
+            // back-translation belongs to the original text; hide it while a swapped value is shown
+            if (a.back != null && a.orig == null) meta.push(el('span', { class: backOk(a) ? 'wikt-ok' : (bad ? 'wikt-bad' : 'wikt-src'), text: `역번역: ${a.back || '(없음)'}` }));
+            let chip;
+            if (a.alt != null) {
+                const label = s.provider === 'ai' ? 'Google' : 'AI';
+                if (cmpOk(a)) meta.push(el('span', { class: 'wikt-ok', text: `${label}도 같음` }));
+                else {
+                    meta.push(el('span', { class: 'wikt-bad', text: `${label}: ${a.alt.join(' / ') || '(없음)'}` }));
+                    for (const alt of a.alt.slice(0, 2)) acts.push(swapBtn(`${alt}(으)로 바꾸기`, () => swapTo(a, chip, alt)));
+                }
+            }
+            if (a.orig != null) {
+                meta.push(el('span', { class: 'wikt-src', text: `원래: ${a.orig}` }));
+                acts.push(swapBtn(`↩ 원래대로 (${a.orig})`, () => swapTo(a, chip, a.orig)));
+            }
+            chip = el('div', { class: `wikt-chip ${bad ? 'is-bad' : 'is-ok'}` },
+                el('div', { class: 'wikt-chiphead' }, el('span', { class: bad ? 'wikt-bad' : 'wikt-ok', text: bad ? '⚠️' : '✔' }),
+                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: langLabel(a.lang) })),
+                el('small', { class: 'wikt-chipmeta' }, meta),
+                acts.length ? el('div', { class: 'wikt-chipacts' }, acts) : null);
+            return chip;
+        };
+        for (const a of adds) box.append(makeChip(a));
+        return box;
+    }
+
+    ui.renderPreview = () => {
+        preview.replaceChildren();
+        const has = state.rows.length > 0;
+        applyBtn.style.display = has ? '' : 'none';
+        clearTransBtn.style.display = has ? '' : 'none';
+        resultsSec.style.display = has ? '' : 'none';
+        if (!has) return;
+        const master = el('input', { type: 'checkbox', checked: state.rows.every((r) => r.checked !== false) });
+        master.addEventListener('change', () => {
+            for (const r of state.rows) { r.checked = master.checked; r.cb.checked = master.checked; }
+            ui.persist('translate');
+        });
+        preview.append(el('label', { class: 'wikt-master' }, master, ' 전체 체크'));
+        for (const r of state.rows) {
+            const e = state.data.entries[r.uid];
+            const cb = el('input', { type: 'checkbox', checked: r.checked !== false });
+            cb.addEventListener('change', () => { r.checked = cb.checked; ui.persist('translate'); });
+            r.cb = cb;
+            r.inputs = {};
+            const item = el('div', { class: 'wikt-item' },
+                el('label', { class: 'wikt-itemhead' }, cb, el('b', { text: r.title })),
+                seenBox(e, r),
+                el('small', { class: 'wikt-keys', text: `기존 키워드: ${(e?.key || []).join(', ') || '없음'}` }));
+            for (const [f, adds] of Object.entries(r.adds)) {
+                const inp = el('input', { class: 'text_pole', type: 'text', value: r.value?.[f] ?? adds.map((a) => a.t).join(', ') });
+                const remember = () => { (r.value ??= {})[f] = inp.value; ui.persist('translate'); };
+                inp.addEventListener('input', remember);
+                r.inputs[f] = inp;
+                item.append(el('div', { class: 'wikt-addrow' }, el('small', { text: f === 'key' ? '+ 추가 키워드' : '+ 보조 키워드' }), inp));
+                const checks = renderChecks(adds, inp, remember);
+                if (checks) item.append(checks);
+            }
+            if (Object.values(r.adds).flat().some(isSuspicious)) item.classList.add('has-warn');
+            preview.append(item);
+        }
+        updateResultCounts();
+        applyFilter();
+    };
+
+    /** The entry text next to its proposals, with the names we looked for marked, so they're easy to compare. */
+    function seenBox(e, r) {
+        const text = entryText(e);
+        if (!text) return el('small', { class: 'wikt-note', text: '본문 없음' });
+        const mode = r.seen?.mode || 'none';
+        const n = r.seen?.chars || s.contentChars;
+        const label = mode === 'full' ? 'AI가 읽은 본문 (전문)'
+            : mode === 'snippet' ? `AI가 읽은 본문 (앞 ${n}자)`
+                : mode === 'keywords' ? `본문 앞 ${n}자 · AI에게는 안 보냈어요`
+                    : `본문 앞 ${n}자 · 번역기에는 안 보냈어요`;
+        const terms = [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
+            .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
+        const quote = el('div', { class: 'wikt-quote' });
+        const short = mode === 'full' ? text : text.slice(0, n);
+        const show = (full) => {
+            quote.replaceChildren(...markTerms(full ? text : short, terms));
+            if (!full && short.length < text.length) quote.append(' …');
+        };
+        show(false);
+        const more = short.length < text.length
+            ? el('span', { class: 'menu_button wikt-swap', text: '전체 보기', onclick: () => { const full = more.textContent === '전체 보기'; show(full); more.textContent = full ? '접기' : '전체 보기'; } })
+            : null;
+        return el('details', { class: 'wikt-seen', open: true }, el('summary', { text: label }), quote, more);
+    }
+
+    clearTransBtn.addEventListener('click', () => {
+        if (ui.blocked()) return;
+        state.rows = [];
+        ui.dropCache('translate');
+        ui.renderPreview();
+        ui.status.textContent = '저장된 번역 결과를 지웠어요.';
+    });
+
+    applyBtn.addEventListener('click', async () => {
+        if (ui.blocked() || !state.rows.length) return;
+        const ops = [];
+        for (const r of state.rows) {
+            if (!r.cb.checked) continue;
+            for (const [f, inp] of Object.entries(r.inputs)) {
+                const langByWord = new Map((r.adds[f] || []).map((a) => [a.t, a.lang]));
+                for (const k of splitInput(inp.value)) ops.push({ uid: r.uid, f, op: 'add', k, lang: langByWord.get(k) || detectLang(k) });
+            }
+        }
+        await ui.applyChanges(ops, '추가할 키워드가 없어요.', '저장 실패', (res) => {
+            if (!ui.toastAdded(res)) return;
+            state.rows = [];
+            ui.dropCache('translate');
+            ui.renderPreview();
+            ui.renderPickList();
+            ui.status.textContent = '적용 완료! 잘못됐으면 "마지막 작업 되돌리기"를 눌러주세요. (창을 닫거나 새로고침해도 돼요)';
+            ui.refreshDiagBadge();
+        });
+    });
+}

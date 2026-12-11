@@ -1,0 +1,65 @@
+// Settings tab: AI connection, translation prompt, speed and batch sizes, the World Info button.
+import { DEFAULT_RULES, MAX_UNDO, SPEED_DEFAULTS, SPEED_LIMITS } from '../constants.js';
+import { el, save } from '../core.js';
+import { getProfiles } from '../translate.js';
+import { checkSetting, numField } from './controls.js';
+import { syncWIButton } from './wi-button.js';
+
+export function buildSettingsTab(ui) {
+    const { s } = ui;
+
+    const profSel = el('select', { class: 'text_pole' });
+    const profNote = el('small', { class: 'wikt-note', text: '저장된 연결 프로필이 없어서 현재 연결만 쓸 수 있어요. (API 연결 화면의 Connection Profile에서 저장 가능)' });
+    ui.fillProfiles = () => {
+        const profiles = getProfiles();
+        profSel.replaceChildren(
+            el('option', { value: '', text: '현재 연결 (지금 채팅에 쓰는 API)' }),
+            ...profiles.map((p) => el('option', { value: p.id, text: `프로필: ${p.name}` })));
+        profSel.value = profiles.some((p) => p.id === s.aiProfile) ? s.aiProfile : '';
+        profNote.style.display = profiles.length ? 'none' : '';
+    };
+    profSel.addEventListener('change', () => { s.aiProfile = profSel.value; save(); ui.updateVisibility(); });
+
+    const rulesArea = el('textarea', { class: 'text_pole wikt-rules', rows: 6, value: s.aiRules || DEFAULT_RULES });
+    rulesArea.addEventListener('input', () => { s.aiRules = rulesArea.value.trim() === DEFAULT_RULES ? '' : rulesArea.value; save(); });
+
+    // speed and batch sizes: [key, label, step, extra help after the recommended value]
+    const speedRows = [
+        ['freeBatch', '무료 번역: 한 번에 보내는 키워드 수', 1, ''],
+        ['freeDelay', '무료 번역: 요청 사이 대기 (ms)', 100, ' · 1000ms = 1초'],
+        ['aiBatch', 'AI: 한 번에 보내는 키워드 수', 1, ' · 크면 요청 수↓ 대신 응답이 잘리거나 형식이 깨질 수 있어요'],
+        ['aiDelay', 'AI: 요청 사이 대기 (ms)', 100, ''],
+        ['aiChunkChars', 'AI 번역: 한 번에 보내는 최대 글자 수', 1000, ' · 본문/전문을 보낼 때 이 크기를 넘으면 나눠서 보내요'],
+        ['diagChunkChars', 'AI 진단: 한 번에 보내는 채팅 글자 수', 500, ' · 범위가 길면 이 크기로 나눠서 보내요'],
+        ['chatEntries', 'AI 진단: 한 번에 보내는 엔트리 수', 5, ''],
+    ].map(([key, label, stepBy, help]) => Object.assign(numField(label, key, ...SPEED_LIMITS[key], stepBy, `추천 ${SPEED_DEFAULTS[key]}${help}`), { key }));
+    const speedInputs = Object.fromEntries(speedRows.map((row) => [row.key, row.input]));
+    const restoreSpeed = () => {
+        for (const [k, v] of Object.entries(SPEED_DEFAULTS)) { s[k] = v; speedInputs[k].value = v; }
+        save();
+        toastr.info('추천값으로 되돌렸어요.');
+    };
+
+    const tab = el('div', { class: 'wikt-tab', style: 'display:none' },
+        el('h4', { text: 'AI 연결' }),
+        el('div', { class: 'wikt-row' }, profSel),
+        profNote,
+        el('h4', { text: 'AI에 보내는 내용' }),
+        el('small', { class: 'wikt-note', text: '키워드만 / 본문 일부 / 월드인포 전문 선택은 번역 탭에 있어요. 본문은 AI 연결로만 가고 구글/빙으로는 절대 안 가요.' }),
+        el('details', {},
+            el('summary', { text: '번역 프롬프트 보기/수정' }),
+            rulesArea,
+            el('div', { class: 'wikt-row' },
+                el('div', { class: 'menu_button', text: '기본값 복원', onclick: () => { rulesArea.value = DEFAULT_RULES; s.aiRules = ''; save(); } }),
+                el('small', { class: 'wikt-note', text: '대상 언어, 세계관 메모, JSON 응답 형식, 키워드 목록은 자동으로 붙어요.' }))),
+        el('h4', { text: '속도 · 묶음 (과부하/차단 방지)' }),
+        ...speedRows,
+        el('div', { class: 'wikt-row' }, el('div', { class: 'menu_button', text: '속도 설정 추천값으로 복원', onclick: restoreSpeed })),
+        el('small', { class: 'wikt-note', text: '실패하면 잠깐(3초 이상) 쉬고 한 번만 다시 시도해요. 그래도 안 되면 거기서 멈추고, 그때까지 된 것만 보여줘요.' }),
+        el('h4', { text: '기타' }),
+        el('label', { class: 'checkbox_label' }, checkSetting('wiButton', syncWIButton), el('span', { text: '월드인포 편집창에 번역 버튼 표시' })),
+        el('small', { class: 'wikt-note', text: `되돌리기 기록(최근 ${MAX_UNDO}개)과 "확장이 추가한 키워드" 기록은 실리태번 설정에 저장돼서, 새로고침·다른 기기에서도 유지돼요.` }),
+    );
+    ui.fillProfiles();
+    return tab;
+}

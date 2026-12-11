@@ -1,11 +1,6 @@
 // node test/aliases.test.mjs — checks the rules that find other names (자·호…) in entry content.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-
-// index.js runs inside SillyTavern, so take just the helpers and the alias rules out of it
-const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-const part = (from, to) => src.slice(src.indexOf(from), src.indexOf(to));
-const extractAliases = new Function(`${part('const RE_HANGUL', 'const splitInput')}${part('// ---------- other names', '// ---------- Wikidata')}return extractAliases;`)();
+import { extractAliases } from '../src/names.js';
 
 const found = (content, key = [], known = []) => extractAliases({ content, key, keysecondary: [] }, [...known, ...key]).map((x) => `${x.t}:${x.kind}`);
 

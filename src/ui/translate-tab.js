@@ -1,0 +1,339 @@
+// Translate tab, steps 1–4: which entries, which languages, how, check and run.
+import { AI_CONTEXTS, AI_CONTEXT_SHORT, AI_SYSTEM, LANGS, PROVIDER_CARDS } from '../constants.js';
+import { RE_HAN, RE_LETTER, alreadyInLang, chatMessages, clampInt, cleanResult, countHits, detectLang, el, entryTitle, hasKeywords, isRegexKey, keyFields, norm, save, titleKeyword } from '../core.js';
+import { extractAliases } from '../names.js';
+import { writeCache } from '../store.js';
+import { aiTranslateList, aiTranslateNeed, buildAIChunks, buildAIPrompt, eachAdd, freeTranslate, freeTranslateNeed, isSuspicious, makeLinkContext, markInconsistent } from '../translate.js';
+import { checkSetting, fold, langChecks, radios, selectSetting, step } from './controls.js';
+
+export function buildTranslateTab(ui) {
+    const { c, s, state, books } = ui;
+    const updateVisibility = () => ui.updateVisibility();
+
+    // ===== step 1: entries =====
+    const bookSel = el('select', { class: 'text_pole' }, books.map((b) => el('option', { value: b, text: b })));
+    bookSel.value = state.book;
+    ui.bookSel = bookSel;
+
+    const scopeAll = el('input', { type: 'radio', name: 'wikt_scope', value: 'all', checked: true });
+    const scopePick = el('input', { type: 'radio', name: 'wikt_scope', value: 'pick' });
+    const scopeSeg = el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': '범위' },
+        el('label', {}, scopeAll, el('span', { text: '전체 엔트리' })),
+        el('label', {}, scopePick, el('span', { text: '골라서' })));
+    const filterInput = el('input', { class: 'text_pole', type: 'search', placeholder: '엔트리 검색' });
+    const pickList = el('div', { class: 'wikt-picklist' });
+    const pickCount = el('small', {});
+    const pickBox = el('div', { class: 'wikt-pickbox', style: 'display:none' },
+        el('div', { class: 'wikt-row' }, filterInput,
+            el('div', { class: 'menu_button', text: '전체 선택', onclick: () => setAllPicked(true) }),
+            el('div', { class: 'menu_button', text: '전체 해제', onclick: () => setAllPicked(false) }),
+            pickCount),
+        pickList);
+    const secCb = checkSetting('includeSecondary', updateVisibility);
+    const aliasCb = checkSetting('aliasFromContent', updateVisibility);
+
+    // ===== step 2: languages =====
+    const langBoxes = langChecks('langs', updateVisibility);
+
+    // ===== step 3: how =====
+    const provCards = Object.entries(PROVIDER_CARDS).map(([k, [name, cost]]) => {
+        const r = el('input', { type: 'radio', name: 'wikt_prov', value: k, checked: s.provider === k });
+        r.addEventListener('change', () => { if (r.checked) { s.provider = k; save(); updateVisibility(); } });
+        return el('label', { class: 'wikt-optcard' }, r, el('span', { class: 'wikt-optname', text: name }), el('small', { class: 'wikt-tag', text: cost }));
+    });
+    const hintArea = el('textarea', { class: 'text_pole', rows: 2, placeholder: '예: 한국 무협 세계관(화산귀환풍). 인물·문파 이름은 한자 표기로.', value: s.aiHint });
+    hintArea.addEventListener('input', () => { s.aiHint = hintArea.value; save(); updateVisibility(); });
+    // what the AI gets to see when translating
+    const ctxRadios = radios('wikt_ctx', s.aiContext, Object.entries(AI_CONTEXTS).map(([k, label]) => [k, AI_CONTEXT_SHORT[k], label]),
+        (k) => { s.aiContext = k; save(); updateVisibility(); });
+    const snippetNum = el('input', { class: 'text_pole wikt-num', type: 'number', min: 50, max: 5000, step: 50, value: s.contentChars });
+    snippetNum.addEventListener('input', () => { s.contentChars = clampInt(snippetNum.value, 50, 5000, 300); save(); updateVisibility(); });
+    snippetNum.addEventListener('change', () => { snippetNum.value = s.contentChars; });
+    const snippetBox = el('span', { class: 'wikt-inline' }, '본문 앞 ', snippetNum, '자까지');
+    const ctxNote = el('small', { class: 'wikt-note' });
+    const linkCb = checkSetting('aiLinked', updateVisibility);
+    const ctxBox = el('div', { class: 'wikt-ctxbox' },
+        el('div', { class: 'wikt-label', text: 'AI에게 보낼 정보' }),
+        el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': 'AI에게 보낼 정보' }, ctxRadios),
+        snippetBox,
+        ctxNote,
+        el('label', { class: 'wikt-check' }, linkCb, el('span', {}, el('span', { text: '엔트리 연결 고려' }),
+            el('small', { class: 'wikt-note', text: '로어북 전체 목록 + 이 엔트리가 언급하는 다른 엔트리 + 이미 정한 번역을 같이 보내서, 서로 연결된 이름을 일관되게 번역해요 (예: 화산 → 华山이면 화산파 → 华山派). 많이 언급되는 엔트리부터 번역해요. 요청마다 목록이 붙어서 토큰이 조금 늘어요.' }))));
+    const hintBox = el('div', { class: 'wikt-hint' }, el('div', { class: 'wikt-label', text: '세계관 메모 (선택)' }), hintArea);
+    const aiInfo = el('small', { class: 'wikt-note' });
+
+    // ===== step 4: checks and run =====
+    const backCb = checkSetting('verifyBack', updateVisibility);
+    const backSel = selectSetting('backProvider', [['free', '무료 번역기로 (토큰 0)'], ['ai', 'AI로 (토큰 소모)']], updateVisibility);
+    const cmpCb = checkSetting('verifyCompare', updateVisibility);
+    const cmpLabelText = el('span', {});
+
+    const status = el('div', { class: 'wikt-status' });
+    ui.status = status;
+    const runBtn = el('div', { class: 'menu_button menu_button_icon wikt-primary' }, el('i', { class: 'fa-solid fa-magnifying-glass' }), el('span', { text: '스캔 & 번역' }));
+    const stopBtn = el('div', { class: 'menu_button', text: '중지', style: 'display:none' });
+    const undoBtn = el('div', { class: 'menu_button menu_button_icon', title: '마지막 작업(추가/삭제)을 취소해요. 창을 닫거나 새로고침해도 기록이 남아요.' }, el('i', { class: 'fa-solid fa-rotate-left' }), el('span', { text: '되돌리기' }));
+    ui.busyButtons.push(runBtn, undoBtn);
+    ui.stopButtons.push(stopBtn);
+    stopBtn.addEventListener('click', ui.onStop);
+    undoBtn.addEventListener('click', ui.onUndo);
+
+    // AI is used for translating (main or cross-check) / at all (incl. AI back-translation)
+    const aiTranslates = () => s.provider === 'ai' || (s.verifyCompare && s.provider !== 'ai');
+    const snippetText = () => (s.aiContext === 'snippet' ? ` 앞 ${s.contentChars}자` : '');
+    ui.updateVisibility = () => {
+        updateSummaries();
+        const otherIsAI = s.provider !== 'ai';
+        cmpLabelText.textContent = otherIsAI
+            ? ' 교차 비교: AI 번역과 비교해서 다른 것만 ⚠️ (AI 토큰 소모)'
+            : ' 교차 비교: Google 번역과 비교해서 다른 것만 ⚠️ (무료)';
+        backSel.style.display = s.verifyBack ? '' : 'none';
+        const usesAI = aiTranslates() || (s.verifyBack && s.backProvider === 'ai');
+        hintBox.style.display = usesAI ? '' : 'none';
+        aiInfo.textContent = usesAI ? `AI 연결: ${ui.profileName()} · 바꾸려면 설정 탭` : '';
+        snippetBox.style.display = s.aiContext === 'snippet' ? '' : 'none';
+        ctxBox.classList.toggle('wikt-dim', !aiTranslates());
+        ctxNote.textContent = !aiTranslates()
+            ? 'Google/Bing은 키워드를 한 단어씩 따로 번역해서 이 선택이 적용되지 않아요. 고유명사가 중요하면 번역 방식을 AI로 바꾸거나 교차 비교(AI)를 켜 주세요.'
+            : ({
+                keywords: '가장 저렴해요. 제목과 같은 엔트리의 다른 키워드로만 뜻을 추측해서, 소리만 같은 한자(청명 → 清明/晴明)를 헷갈릴 수 있어요.',
+                snippet: '엔트리 설명 앞부분을 근거로 써요. 보통 이 정도면 고유명사를 잘 잡아요. 토큰은 키워드만보다 몇 배 늘어요.',
+                full: '엔트리 내용 전체를 보내요. 가장 정확하지만 토큰이 가장 많이 들어요. (본문은 AI 연결로만 가고 구글/빙으로는 절대 안 가요)',
+            })[s.aiContext];
+    };
+    // one-line summaries shown on folded sections and above the run button
+    const aiFoldSum = el('small', { class: 'wikt-foldsum' });
+    const verifyFoldSum = el('small', { class: 'wikt-foldsum' });
+    const runSum = el('div', { class: 'wikt-runsum' });
+    function updateSummaries() {
+        aiFoldSum.textContent = aiTranslates()
+            ? [AI_CONTEXT_SHORT[s.aiContext] + snippetText(),
+                `연결 고려 ${s.aiLinked ? '켬' : '끔'}`, s.aiHint.trim() ? '메모 있음' : null].filter(Boolean).join(' · ')
+            : 'AI 번역이나 AI 교차 비교를 쓸 때만 적용돼요';
+        verifyFoldSum.textContent = [s.verifyBack ? `역번역 ${s.backProvider === 'ai' ? 'AI' : '무료'}` : '역번역 끔',
+            `교차 비교 ${s.verifyCompare ? '켬' : '끔'}`].join(' · ');
+        const langs = LANGS.filter((l) => s.langs.includes(l.code)).map((l) => l.label.replace('중국어 ', ''));
+        const who = state.scope === 'pick' ? `선택한 엔트리 ${state.picked.size}개` : '전체 엔트리';
+        const how = PROVIDER_CARDS[s.provider]?.[0] + (s.provider === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${snippetText()})` : '');
+        runSum.replaceChildren(
+            el('div', {}, el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.'),
+            el('small', { class: 'wikt-note', text: [how, s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
+    }
+
+    const tab = el('div', { class: 'wikt-tab' },
+        el('div', { class: 'wikt-config' },
+            step(1, '어떤 엔트리를',
+                el('div', { class: 'wikt-label', text: '로어북' }), bookSel,
+                scopeSeg,
+                pickBox,
+                el('label', { class: 'wikt-check' }, secCb, el('span', { text: '보조 키워드(Optional Filter)도 번역' })),
+                el('label', { class: 'wikt-check' }, aliasCb, el('span', {}, el('span', { text: '본문에서 자·호 같은 다른 이름도 찾기 (토큰 0)' }),
+                    el('small', { class: 'wikt-note', text: '"자는 맹덕(孟德)", "호: 와룡", "字孟德", 이름 옆 괄호 속 한자 같은 표기를 규칙으로 찾아서 결과에 같이 보여줘요.' }))),
+                el('small', { class: 'wikt-note', text: '항상 켜짐(파란불) 엔트리와 정규식(/.../) 키워드는 건너뛰어요. 로어북과 범위(전체/선택)는 진단 탭에도 똑같이 적용돼요.' })),
+            step(2, '어떤 언어를 더할까요',
+                el('div', { class: 'wikt-chips' }, LANGS.map((l, i) => el('label', { class: 'wikt-chipsel' }, langBoxes[i], el('span', { text: l.label }))))),
+            step(3, '어떻게 번역할까요',
+                el('div', { class: 'wikt-optcards', role: 'radiogroup', 'aria-label': '번역 방식' }, provCards),
+                fold('AI 옵션', aiFoldSum, ctxBox, hintBox, aiInfo)),
+            step(4, '확인하고 실행',
+                fold('검증', verifyFoldSum,
+                    el('label', { class: 'wikt-check' }, backCb, el('span', { text: '역번역으로 확인' })), backSel,
+                    el('label', { class: 'wikt-check' }, cmpCb, cmpLabelText)),
+                runSum),
+            el('div', { class: 'wikt-bar' }, undoBtn, stopBtn, runBtn)),
+        status,
+        ui.resultsSec,
+        ui.wdSection,
+    );
+
+    // --- entry picking ---
+    const matchesFilter = (e) => {
+        const q = norm(filterInput.value);
+        return !q || norm(`${entryTitle(e)} ${(e.key || []).join(' ')}`).includes(q);
+    };
+    ui.renderPickList = () => {
+        pickList.replaceChildren();
+        for (const e of ui.entriesOf(state.data)) {
+            if (!matchesFilter(e)) continue;
+            const cb = el('input', { type: 'checkbox', checked: state.picked.has(String(e.uid)) });
+            cb.addEventListener('change', () => { cb.checked ? state.picked.add(String(e.uid)) : state.picked.delete(String(e.uid)); updatePickCount(); });
+            pickList.append(el('label', { class: 'wikt-pick' }, cb, ' ', el('span', { text: entryTitle(e) }),
+                e.constant ? el('small', { class: 'wikt-tag', text: '항상켜짐' }) : null,
+                el('small', { class: 'wikt-keys', text: (e.key || []).join(', ') })));
+        }
+        updatePickCount();
+    };
+    function setAllPicked(v) {
+        for (const e of ui.entriesOf(state.data)) {
+            if (!matchesFilter(e)) continue;
+            v ? state.picked.add(String(e.uid)) : state.picked.delete(String(e.uid));
+        }
+        ui.renderPickList();
+    }
+    const updatePickCount = () => { pickCount.textContent = `${state.picked.size}개 선택`; };
+    const onScope = () => { state.scope = scopePick.checked ? 'pick' : 'all'; pickBox.style.display = state.scope === 'pick' ? '' : 'none'; };
+    scopeAll.addEventListener('change', onScope);
+    scopePick.addEventListener('change', onScope);
+    filterInput.addEventListener('input', ui.renderPickList);
+    bookSel.addEventListener('change', async () => { state.book = bookSel.value; await ui.loadBook(); });
+
+    /** Source words to translate for a field. An entry with no keywords uses its title, and the result goes to the primary keywords. */
+    function sourcesOf(e, f) {
+        if (hasKeywords(e)) return e[f] || [];
+        if (f !== 'key') return [];
+        const t = titleKeyword(e);
+        return t ? [t] : [];
+    }
+
+    // ===== translate =====
+    runBtn.addEventListener('click', async () => {
+        if (ui.blocked()) return;
+        const langs = langBoxes.filter((x) => x.checked).map((x) => x.value);
+        if (!langs.length) { toastr.warning('추가할 언어를 하나 이상 골라주세요.'); return; }
+        if (!state.data) await ui.loadBook();
+        const fields = keyFields(s.includeSecondary);
+        const targets = ui.translateTargets();
+        if (!targets.length) { toastr.info('번역할 엔트리가 없어요. (범위/선택을 확인해 주세요)'); return; }
+
+        // unique (lang, keyword) jobs → first entry that uses it (for AI context)
+        const need = new Map(langs.map((l) => [l, new Map()]));
+        for (const e of targets) {
+            for (const f of fields) {
+                for (const kw of sourcesOf(e, f)) {
+                    const k = String(kw).trim();
+                    if (!k || isRegexKey(k) || !RE_LETTER.test(k)) continue;
+                    for (const l of langs) if (!alreadyInLang(k, l) && !need.get(l).has(k)) need.get(l).set(k, e);
+                }
+            }
+        }
+        const total = [...need.values()].reduce((a, m) => a + m.size, 0);
+        // other names written in the content (자·호…), no tokens; Chinese spellings only when a Chinese/Japanese target is chosen
+        const aliasesOf = new Map();
+        if (s.aliasFromContent) {
+            const wantHan = langs.some((l) => l.startsWith('zh') || l === 'ja');
+            for (const e of targets) {
+                const list = extractAliases(e, [entryTitle(e), titleKeyword(e), ...(e.key || [])])
+                    .filter((x) => wantHan || !RE_HAN.test(x.t));
+                if (list.length) aliasesOf.set(String(e.uid), list);
+            }
+        }
+        if (!total && !aliasesOf.size) { toastr.info('번역이 필요한 키워드가 없어요. 이미 해당 언어로 되어 있어요.'); return; }
+
+        const provider = s.provider;
+        const freeProv = provider === 'ai' ? 'google' : provider;
+        const aiMain = provider === 'ai';
+        const aiCompare = s.verifyCompare && !aiMain;
+        const aiBack = s.verifyBack && s.backProvider === 'ai';
+        // link context is built from the whole book (not just the selected entries), so relations outside the scope still help
+        const makeLink = () => (s.aiLinked ? makeLinkContext(ui.entriesOf(state.data)) : null);
+        if (total && (aiMain || aiCompare || aiBack)) {
+            const uniq = new Set([...need.values()].flatMap((m) => [...m.keys()]));
+            const langsUsed = [...need.keys()].filter((l) => need.get(l).size);
+            const link = makeLink();
+            const chunks = buildAIChunks(need, link);
+            const chars = chunks.reduce((a, g) => a + AI_SYSTEM.length + buildAIPrompt(g, langsUsed, link).prompt.length, 0);
+            const uses = [aiMain ? '번역' : null, aiCompare ? '교차 비교' : null, aiBack ? '역번역' : null].filter(Boolean).join(' + ');
+            const what = `키워드 ${uniq.size}개 + 엔트리 제목` + ({ keywords: ' (본문 X)', snippet: ` + 본문 앞 ${s.contentChars}자`, full: ' + 월드인포 전문' })[s.aiContext] +
+                (link ? ' + 로어북 목록·연결' : '');
+            const msg = `${ui.profileName()}로 AI ${uses}을 해요.\n번역 단계: ${what}, 요청 ${chunks.length}번 · 약 ${chars.toLocaleString()}자` +
+                (aiBack ? '\n역번역 단계: 번역 결과 개수만큼 추가 요청' : '') + '\n진행할까요?';
+            const ok = await c.Popup.show.confirm('AI 사용 확인', msg);
+            if (!ok) return;
+        }
+
+        const job = ui.beginJob('translate');
+        const book = state.book, cache = state.cache;
+        const isCancelled = ui.isCancelled;
+        const results = new Map();
+        let other = null;
+        try {
+            if (!total) { /* only other names from the content this time */ }
+            else if (aiMain) await aiTranslateNeed(need, ui.phase('AI 번역 중', total), isCancelled, results, makeLink());
+            else await freeTranslateNeed(provider, need, ui.phase('번역 중', total), isCancelled, results);
+
+            if (total && s.verifyCompare && !isCancelled()) {
+                await ui.gap(aiMain ? 'free' : 'ai');
+                other = new Map();
+                if (aiMain) await freeTranslateNeed('google', need, ui.phase('비교용 Google 번역 중', total), isCancelled, other);
+                else await aiTranslateNeed(need, ui.phase('비교용 AI 번역 중', total), isCancelled, other, makeLink());
+            }
+        } catch (e) {
+            ui.reportError(e, '번역 중단');
+        }
+
+        // build proposals
+        state.rows = [];
+        for (const e of targets) {
+            const row = { uid: String(e.uid), title: entryTitle(e), adds: {}, seen: { mode: total && (aiMain || aiCompare) ? s.aiContext : 'none', chars: s.contentChars } };
+            for (const f of fields) {
+                const seen = new Set((e[f] || []).map(norm));
+                const adds = [];
+                const push = (t, a) => { if (seen.has(norm(t))) return; seen.add(norm(t)); adds.push({ t, ...a }); };
+                // keyword-less entry: its title becomes a keyword too, next to the translations
+                if (f === 'key' && !hasKeywords(e)) for (const t of sourcesOf(e, f)) push(t, { src: t, lang: detectLang(t), alt: null });
+                for (const kw of sourcesOf(e, f)) {
+                    const src = String(kw).trim();
+                    for (const l of langs) {
+                        for (const t0 of results.get(`${l}\0${src}`) || []) {
+                            const t = cleanResult(t0);
+                            if (!t) continue;
+                            const alt = other ? (other.get(`${l}\0${src}`) || []).map(cleanResult).filter(Boolean) : null;
+                            push(t, { src, lang: l, alt, unsure: results.has(`?\0${src}`) || undefined });
+                        }
+                    }
+                }
+                if (f === 'key') {
+                    for (const x of aliasesOf.get(String(e.uid)) || []) push(x.t, { src: '본문', lang: detectLang(x.t), alt: null, alias: x.kind });
+                }
+                if (adds.length) row.adds[f] = adds;
+            }
+            if (Object.keys(row.adds).length) state.rows.push(row);
+        }
+        markInconsistent(state.rows, results, langs);
+
+        // back-translation of every proposed keyword into its source keyword's language
+        if (s.verifyBack && !isCancelled() && state.rows.length) {
+            const back = new Map();
+            const byLang = new Map();
+            for (const a of eachAdd(state.rows)) {
+                if (a.alias) continue; // found as written in the content, nothing to back-translate
+                const bl = detectLang(a.src);
+                if (!byLang.has(bl)) byLang.set(bl, new Set());
+                byLang.get(bl).add(a.t);
+            }
+            const n = [...byLang.values()].reduce((x, set) => x + set.size, 0);
+            const prog = ui.phase(aiBack ? 'AI 역번역 중' : '역번역 중', n);
+            try {
+                for (const [bl, set] of byLang) {
+                    if (isCancelled()) break;
+                    await ui.gap(aiBack ? 'ai' : 'free');
+                    const part = new Map();
+                    try {
+                        if (aiBack) await aiTranslateList([...set], bl, prog, isCancelled, part);
+                        else await freeTranslate(freeProv, [...set], bl, prog, isCancelled, part);
+                    } finally {
+                        for (const [t, v] of part) back.set(`${bl}\0${t}`, cleanResult(Array.isArray(v) ? v[0] : v));
+                    }
+                }
+            } catch (e) { ui.reportError(e, '역번역 중단'); }
+            for (const a of eachAdd(state.rows)) {
+                if (a.alias) continue;
+                a.back = back.get(`${detectLang(a.src)}\0${a.t}`) ?? null;
+            }
+        }
+        const hay = norm(chatMessages().join('\n'));
+        for (const a of eachAdd(state.rows)) a.hits = hay ? countHits(hay, a.t) : null;
+        const warn = [...eachAdd(state.rows)].filter(isSuspicious).length;
+        const summary = `${job.cancel ? '중지됨 — 지금까지 된 것: ' : '완료 — '}새 키워드가 생긴 엔트리 ${state.rows.length}개` +
+            `${warn ? `, 확인이 필요한 키워드 ⚠️ ${warn}개` : ''}.${state.rows.length ? " 확인 후 '적용'을 눌러주세요." : ''}`;
+        // save first, so a re-opened window (or another device) can load it as soon as the job is done
+        if (state.rows.length) cache.translate = { time: Date.now(), rows: ui.plainRows(), status: summary };
+        else delete cache.translate;
+        await writeCache(book, cache);
+        ui.renderPreview();
+        status.textContent = summary;
+        ui.endJob(job, summary.split('.')[0]);
+    });
+
+    return tab;
+}

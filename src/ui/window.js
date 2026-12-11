@@ -1,0 +1,272 @@
+// The translator window: shared state and helpers, tabs, theme, background jobs, closing.
+// Each tab is built in its own file and talks to the others through the `ui` object.
+import { UI_THEMES } from '../constants.js';
+import { ctx, el, getSettings, norm, save, sleep, speed, splitInput } from '../core.js';
+import { applyOps, currentJob, jobRunning, loadCache, startJob, undoLast, writeCache, writeCacheSoon } from '../store.js';
+import { getProfiles } from '../translate.js';
+import { radios } from './controls.js';
+import { buildDiagTab } from './diagnose-tab.js';
+import { buildResults } from './results.js';
+import { buildSettingsTab } from './settings-tab.js';
+import { buildTranslateTab } from './translate-tab.js';
+import { buildWikidata } from './wikidata.js';
+
+export async function openTranslator(presetBook) {
+    const c = ctx();
+    const s = getSettings();
+    const books = c.getWorldInfoNames();
+    if (!books.length) { toastr.info('월드인포(로어북)가 하나도 없어요.'); return; }
+
+    const state = { book: books.includes(presetBook) ? presetBook : books[0], data: null, scope: 'all', picked: new Set(), rows: [], busy: false, job: null, cache: {} };
+    /** Shared by all tabs. Each build* call below adds its elements and functions to it. */
+    const ui = { c, s, state, books, busyButtons: [], stopButtons: [] };
+    ui.isCancelled = () => !!state.job?.cancel;
+
+    // --- entries ---
+    ui.entriesOf = (data) => Object.values(data?.entries || {}).sort((a, b) => (a.displayIndex ?? a.uid) - (b.displayIndex ?? b.uid));
+    const inScope = (e) => !e.constant && (state.scope === 'all' || state.picked.has(String(e.uid)));
+    /** Diagnose targets: entries with primary keywords. */
+    ui.targetEntries = () => ui.entriesOf(state.data).filter((e) => inScope(e) && (e.key || []).length);
+    /** Translate targets: entries with only secondary keywords or no keywords at all are included too. */
+    ui.translateTargets = () => ui.entriesOf(state.data).filter(inScope);
+    ui.profileName = () => {
+        const p = getProfiles().find((x) => x.id === s.aiProfile);
+        return p ? `프로필 "${p.name}"` : '현재 연결';
+    };
+
+    // --- busy state, progress, errors ---
+    ui.setBusy = (b) => {
+        state.busy = b;
+        for (const x of ui.busyButtons) x.classList.toggle('disabled', b);
+        ui.bookSel.disabled = b;
+        const isJob = b && state.job && !state.job.done;
+        for (const x of ui.stopButtons) x.style.display = isJob ? '' : 'none';
+    };
+    /** Blocks a new action while something runs; explains when another book's job is running. */
+    ui.blocked = () => {
+        if (jobRunning() && currentJob.book !== state.book) {
+            toastr.warning(`다른 로어북("${currentJob.book}")에서 작업이 진행 중이에요. 끝난 뒤에 해 주세요.`);
+            return true;
+        }
+        return state.busy || jobRunning();
+    };
+    ui.onStop = () => {
+        if (state.job) state.job.cancel = true;
+        ui.status.textContent = ui.diagStatus.textContent = '중지하는 중… (지금 보내는 요청이 끝나면 멈춰요)';
+    };
+    ui.phase = (label, total, target = ui.status) => {
+        let done = 0;
+        const set = (t) => { target.textContent = t; if (state.job) state.job.text = t; };
+        set(`${label}… 0 / ${total}`);
+        return (n) => { done += n; set(`${label}… ${Math.min(done, total)} / ${total}`); };
+    };
+    ui.reportError = (e, title) => {
+        console.error('[WIKT]', e);
+        toastr.error(String(e?.message || e) + (e?.cause ? ` (${e.cause.message || e.cause})` : ''), title);
+    };
+    /** Pause between phases too, so a new phase's first request doesn't follow the last one instantly. */
+    ui.gap = (kind) => sleep(speed(kind === 'ai' ? 'aiDelay' : 'freeDelay'));
+
+    // --- saving keyword changes ---
+    /** Applies ops to the book with the buttons disabled; done(res) updates the window afterwards. */
+    ui.applyChanges = async (ops, emptyMsg, errorTitle, done) => {
+        if (!ops.length) { toastr.info(emptyMsg); return; }
+        ui.setBusy(true);
+        try {
+            const res = await applyOps(state.book, ops);
+            state.data = res.data;
+            await done(res);
+        } catch (e) {
+            ui.reportError(e, errorTitle);
+        } finally {
+            ui.setBusy(false);
+        }
+    };
+    /** Toast for an apply that only adds; false when nothing was new. */
+    ui.toastAdded = (res) => {
+        if (!res.added) { toastr.info('새로 추가할 키워드가 없어요. (이미 다 있어요)'); return false; }
+        toastr.success(`엔트리 ${res.entries}개에 키워드 ${res.added}개를 추가했어요.`, state.book);
+        return true;
+    };
+    ui.onUndo = async () => {
+        if (ui.blocked()) return;
+        const r = await undoLast();
+        if (r && r.book === state.book) { state.data = r.data; ui.renderPickList(); ui.clearDiag(); ui.refreshDiagBadge(); }
+    };
+
+    // --- last results cache (per book, server file) ---
+    ui.plainRows = () => state.rows.map((r) => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null, seen: r.seen || null }));
+    ui.plainDiag = (d) => ({ rows: (d?.rows || []).map((r) => ({ ...r, items: r.items.map(({ cb, ...it }) => it) })) });
+    ui.stamp = (t) => new Date(t).toLocaleString();
+    /** Saves the shown results again after a tick or edit ('translate' or 'diag'). */
+    ui.persist = (kind) => {
+        if (!state.cache[kind]) return;
+        state.cache[kind].rows = kind === 'translate' ? ui.plainRows() : ui.plainDiag(state.diag).rows;
+        writeCacheSoon(state.book, state.cache);
+    };
+    /** Removes the saved result of one kind ('translate' or 'diag'). */
+    ui.dropCache = (kind) => {
+        delete state.cache[kind];
+        writeCache(state.book, state.cache);
+    };
+
+    /** Drops cached suggestions the book no longer needs (already added, removed, entry gone). */
+    function reconcileTranslate(rows) {
+        const out = [];
+        for (const r of rows || []) {
+            const e = state.data?.entries?.[r.uid];
+            if (!e) continue;
+            const adds = {};
+            const value = {};
+            for (const [f, list] of Object.entries(r.adds || {})) {
+                const have = new Set((e[f] || []).map(norm));
+                const keep = list.filter((a) => !have.has(norm(a.t)));
+                const v = r.value?.[f] != null ? splitInput(r.value[f]).filter((w) => !have.has(norm(w))).join(', ') : null;
+                if (keep.length || v) { adds[f] = keep.length ? keep : list.filter((a) => splitInput(v).includes(a.t)); if (v != null) value[f] = v; }
+            }
+            if (Object.keys(adds).length) out.push({ ...r, adds, value: Object.keys(value).length ? value : null });
+        }
+        return out;
+    }
+    function reconcileDiag(rows) {
+        const out = [];
+        for (const r of rows || []) {
+            const e = state.data?.entries?.[r.uid];
+            if (!e) continue;
+            const items = r.items.filter((it) => {
+                const has = (e[it.f] || []).some((k) => norm(k) === norm(it.k));
+                return it.op === 'add' ? !has : has;
+            });
+            if (items.length) out.push({ ...r, items });
+        }
+        return out;
+    }
+
+    ui.restoreFromCache = async () => {
+        const book = state.book;
+        const cache = await loadCache(book);
+        if (state.book !== book) return; // book switched meanwhile
+        state.cache = cache;
+        if (cache.translate) {
+            state.rows = reconcileTranslate(cache.translate.rows);
+            if (state.rows.length) {
+                ui.renderPreview();
+                ui.status.textContent = `📌 마지막 결과를 불러왔어요 (${ui.stamp(cache.translate.time)}) — 엔트리 ${state.rows.length}개. ${cache.translate.status || ''}`;
+            } else delete cache.translate;
+        }
+        if (cache.diag) {
+            const rows = reconcileDiag(cache.diag.rows);
+            if (rows.length) ui.renderDiag({ rows }, `📌 마지막 진단 결과를 불러왔어요 (${ui.stamp(cache.diag.time)}). ${cache.diag.summary || ''}`);
+            else delete cache.diag;
+        }
+        if (!cache.translate && !cache.diag && cache.book) writeCache(book, cache); // nothing left → remove the file
+    };
+
+    // --- background jobs ---
+    ui.beginJob = (kind) => {
+        state.job = startJob(state.book, kind);
+        ui.setBusy(true);
+        return state.job;
+    };
+    ui.endJob = (job, doneText) => {
+        job.done = true;
+        job.text = doneText;
+        if (!job.popupOpen) toastr.success(`${doneText} — 번역기를 다시 열면 결과가 있어요.`, `${job.book} · 백그라운드 작업 완료`, { timeOut: 10000 });
+        if (state.job === job) ui.setBusy(false);
+    };
+    /** Re-opened while a job is running: show its progress and load the results once it finishes. */
+    function attachToJob(job) {
+        state.job = job;
+        job.popupOpen = true;
+        ui.setBusy(true);
+        const target = job.kind === 'translate' ? ui.status : ui.diagStatus;
+        if (job.kind !== 'translate') showTab('d');
+        const tick = async () => {
+            if (state.closed) { clearInterval(timer); return; }
+            if (!job.done) { target.textContent = `⏳ 백그라운드에서 진행 중 — ${job.text || '준비 중'}`; return; }
+            clearInterval(timer);
+            ui.setBusy(false);
+            await ui.restoreFromCache();
+        };
+        const timer = setInterval(tick, 500);
+        tick();
+    }
+
+    ui.loadBook = async () => {
+        state.data = await c.loadWorldInfo(state.book);
+        state.picked.clear();
+        state.rows = [];
+        ui.renderPreview();
+        ui.status.textContent = '';
+        ui.renderPickList();
+        ui.clearDiag();
+        ui.clearWD();
+        ui.refreshDiagBadge();
+        await ui.restoreFromCache();
+        if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
+    };
+
+    // --- tabs ---
+    ui.tabBtnD = el('div', { class: 'wikt-tabbtn', text: '진단', title: '채팅에서 안 걸리는 키워드 정리, 실제 표기 학습' });
+    buildResults(ui);
+    buildWikidata(ui);
+    const tabs = { t: buildTranslateTab(ui), d: buildDiagTab(ui), s: buildSettingsTab(ui) };
+    const tabBtns = { t: el('div', { class: 'wikt-tabbtn active', text: '번역' }), d: ui.tabBtnD, s: el('div', { class: 'wikt-tabbtn', text: '설정' }) };
+    function showTab(which) {
+        for (const k of Object.keys(tabs)) {
+            tabs[k].style.display = which === k ? '' : 'none';
+            tabBtns[k].classList.toggle('active', which === k);
+        }
+        if (which === 's') ui.fillProfiles();
+        ui.updateVisibility();
+        ui.diagBookLabel.textContent = state.book + (state.scope === 'pick' ? ` · 선택한 엔트리 ${state.picked.size}개` : ' · 전체 엔트리');
+    }
+    for (const k of Object.keys(tabBtns)) tabBtns[k].addEventListener('click', () => showTab(k));
+
+    // theme: 기본 follows SillyTavern's theme, 라이트/다크 override its colors inside this window only
+    const themeRadios = radios('wikt_theme', s.uiTheme || 'auto',
+        Object.entries(UI_THEMES).map(([k, label]) => [k, label, k === 'auto' ? '실리태번 테마를 따라가요' : `${label} 모드`]),
+        (k) => { s.uiTheme = k; save(); applyTheme(); });
+    function applyTheme() {
+        const theme = s.uiTheme || 'auto';
+        for (const n of [root, root.closest('.popup')]) {
+            if (!n) continue;
+            n.classList.add('wikt-themed');
+            n.dataset.wiktTheme = theme;
+        }
+    }
+    const root = el('div', { class: 'wikt-root' },
+        el('div', { class: 'wikt-head' },
+            el('h3', { text: '월드인포 키워드 번역' }),
+            el('div', { class: 'wikt-seg wikt-seg-sm', role: 'radiogroup', 'aria-label': '화면 테마' }, themeRadios)),
+        el('div', { class: 'wikt-tabs' }, tabBtns.t, tabBtns.d, tabBtns.s),
+        tabs.t,
+        tabs.d,
+        tabs.s,
+    );
+
+    await ui.loadBook();
+    ui.updateVisibility();
+    applyTheme();
+    requestAnimationFrame(applyTheme); // the popup frame exists once the popup is shown
+    setTimeout(applyTheme, 50);
+    await c.callGenericPopup(root, c.POPUP_TYPE.TEXT, '', {
+        wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, okButton: '닫기',
+        // Closing while a job runs: ask whether to keep it going in the background or stop it.
+        onClosing: async () => {
+            const job = state.job;
+            if (!job || job.done) return true;
+            const what = job.kind === 'translate' ? '번역' : 'AI 진단';
+            const answer = await c.callGenericPopup(
+                `${what}이 아직 진행 중이에요. (${job.text || '준비 중'})<br><br>백그라운드에서 계속하면 창을 닫아도 진행되고, 끝나면 알림이 떠요. 다시 열면 결과가 그대로 있어요.`,
+                c.POPUP_TYPE.TEXT, '', { okButton: '백그라운드에서 계속', cancelButton: '취소', customButtons: ['중지하고 닫기'] });
+            if (answer === c.POPUP_RESULT.AFFIRMATIVE) { job.popupOpen = false; return true; }
+            if (answer === 2) { job.cancel = true; job.popupOpen = false; return true; }
+            return false;
+        },
+        onClose: () => {
+            state.closed = true;
+            if (state.job && !state.job.done) state.job.popupOpen = false;
+        },
+    });
+}
