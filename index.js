@@ -416,13 +416,15 @@ function extractAliases(e, knownNames) {
         if (!t || t.length > 8 || have.has(norm(t)) || names.has(norm(t)) && have.has(norm(t))) return;
         if (!out.has(norm(t))) out.set(norm(t), { t, kind });
     };
-    // Korean markers: 자는 맹덕 / 자: 맹덕 / 자(字)는 맹덕(孟德)
-    const reKo = new RegExp(`(?:^|[\\s,.;·(\\[「『"'“‘])(${ALIAS_KO_MARKERS})\\s*(?:\\(\\s*[字號号]\\s*\\)\\s*)?(?:는|은|:|：|=)\\s*["'“‘「『]?([가-힣]{1,6}|[${HAN}]{1,6})(?:\\s*\\(\\s*([${HAN}]{1,6})\\s*\\))?`, 'g');
+    // Korean markers: 자는 맹덕 / 자: 맹덕 / 자(字)는 맹덕(孟德) / **자**: 맹덕 / 자 — 孟德(맹덕) / 자는 공대이다
+    const reKo = new RegExp(`(?:^|[\\s,.;·(\\[「『"'“‘*])(${ALIAS_KO_MARKERS})\\s*(?:\\(\\s*[字號号]\\s*\\)\\s*)?\\**\\s*(?:는|은|:|：|=|[—–-](?=\\s))\\s*\\**\\s*["'“‘「『]?` +
+        `(?:([가-힣]{1,6}?)(?:이다|이며|이고|이었다|였다|이라고|라고|이라는|라는|이라|으로)?(?![가-힣])|([${HAN}]{1,6}))(?:\\s*\\(\\s*([${HAN}]{1,6}|[가-힣]{1,6})\\s*\\))?`, 'g');
     for (const m of text.matchAll(reKo)) {
         const kind = ALIAS_KIND[m[1]] || m[1];
-        put(m[2], kind);
-        if (m[3]) put(m[3], kind);
-        names.add(norm(m[2]));
+        const t = m[2] || m[3];
+        put(t, kind);
+        if (m[4]) put(m[4], kind);
+        names.add(norm(t));
     }
     // Chinese markers: 字孟德 / 小字阿瞞 / 號臥龍. 字 also means a written character or handwriting
     // (他的字更难看), so the marker must start a line, follow punctuation or a space, or follow a known name (諸葛亮字孔明).
@@ -437,13 +439,17 @@ function extractAliases(e, knownNames) {
     // English labels: "Courtesy name: Gongtai (公臺)", "Art name: Wolong (臥龍)"
     const reEn = new RegExp(`\\b(courtesy|style|art|pen|childhood|milk|posthumous|dharma|buddhist)[ -]names?\\b|\\b(nickname)s?\\b`, 'gi');
     for (const m of text.matchAll(reEn)) {
-        const rest = text.slice(m.index + m[0].length).match(new RegExp(`^\\s*(?:[:：=]|is|was)?[^\\n(（.;。]{0,40}?[(（]\\s*([${HAN}]{1,6})\\s*[)）]`, 'i'));
+        if (/martial\s*$/i.test(text.slice(Math.max(0, m.index - 10), m.index))) continue; // "martial art names" is not 호
+        // the Chinese spelling may be in brackets or not: "Gongtai (公臺)", "公臺 (Gongtai)", "公臺"
+        const rest = text.slice(m.index + m[0].length).match(new RegExp(`^\\**\\s*(?:[:：=—–-]|is|was)?[^\\n.;。${HAN}]{0,40}?([${HAN}]{1,6})(?![${HAN}])`, 'i'));
         if (rest) put(rest[1], ALIAS_EN_KIND[(m[1] || m[2]).toLowerCase()]);
     }
-    // 맹덕(孟德): Chinese spelling right after a name we know (title, keywords, names found above)
-    const reParen = new RegExp(`([가-힣]{1,8})\\s*\\(\\s*([${HAN}]{1,8})\\s*\\)`, 'g');
+    // 맹덕(孟德) or 孟德(맹덕): the other spelling next to a name we know (title, keywords, names found above)
+    const reParen = new RegExp(`([가-힣]{1,8})\\s*\\(\\s*([${HAN}]{1,8})\\s*\\)|([${HAN}]{1,8})\\s*\\(\\s*([가-힣]{1,8})\\s*\\)`, 'g');
     for (const m of text.matchAll(reParen)) {
-        if (names.has(norm(m[1]))) put(m[2], '한자 표기');
+        const [ko, han] = m[1] ? [m[1], m[2]] : [m[4], m[3]];
+        if (names.has(norm(ko))) put(han, '한자 표기');
+        else if (names.has(norm(han))) put(ko, '한글 표기');
     }
     return [...out.values()];
 }

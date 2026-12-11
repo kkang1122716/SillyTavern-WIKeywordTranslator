@@ -24,4 +24,13 @@ assert.deepEqual(found('曹操，字孟德，小字阿瞞。'), ['孟德:자(字
 assert.deepEqual(found('諸葛亮字孔明，琅琊陽都人。', ['諸葛亮']), ['孔明:자(字)']);
 assert.deepEqual(found('他寫的字很漂亮，號稱第一。'), []);
 assert.deepEqual(found('조조(曹操)는 위나라 군주.', ['조조']), ['曹操:한자 표기']);
+// 1.0.14: the other spelling can stand outside the brackets, or with no brackets at all.
+assert.deepEqual(found('Courtesy name: 公臺 (Gongtai)'), ['公臺:자(字)']);
+assert.deepEqual(found('**Courtesy name:** 公臺\nArt name — 臥龍'), ['公臺:자(字)', '臥龍:호(號)']);
+assert.deepEqual(found('He studied martial art names like 華山劍法.'), []);
+assert.deepEqual(found('**자**: 공대(公臺)\n호 — 臥龍(와룡)'), ['공대:자(字)', '公臺:자(字)', '臥龍:호(號)', '와룡:호(號)']);
+assert.deepEqual(found('진궁의 자는 공대이다.', ['진궁']), ['공대:자(字)']);
+assert.deepEqual(found('陳宮(진궁)은 여포의 책사.', ['진궁']), ['陳宮:한자 표기']);
+assert.deepEqual(found('曹操(조조)는 위나라 군주.', ['曹操']), ['조조:한글 표기']);
+
 console.log('aliases: ok');
