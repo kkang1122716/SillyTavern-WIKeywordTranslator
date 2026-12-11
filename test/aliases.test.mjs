@@ -33,4 +33,6 @@ assert.deepEqual(found('진궁의 자는 공대이다.', ['진궁']), ['공대:�
 assert.deepEqual(found('陳宮(진궁)은 여포의 책사.', ['진궁']), ['陳宮:한자 표기']);
 assert.deepEqual(found('曹操(조조)는 위나라 군주.', ['曹操']), ['조조:한글 표기']);
 
+// 1.0.15: 字 after a quote mark or colon is still handwriting when an adverb follows (“字更難看”).
+assert.deepEqual(found('他說：“字更難看。”\n- Handwriting: 字也不好'), []);
 console.log('aliases: ok');

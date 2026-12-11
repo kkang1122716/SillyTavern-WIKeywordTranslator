@@ -397,8 +397,8 @@ const ALIAS_KIND = { 자: '자(字)', 표자: '자(字)', 字: '자(字)', 表�
 /** English labels ("Courtesy name: Gongtai (公臺)"); the Chinese spelling in brackets is taken. */
 const ALIAS_EN_KIND = { courtesy: '자(字)', style: '자(字)', art: '호(號)', pen: '호(號)', childhood: '아명', milk: '아명',
     posthumous: '시호', dharma: '법명', buddhist: '법명', nickname: '별명' };
-/** Characters of ordinary sentences that don't appear in names (他把这个字写坏了, 號稱第一). */
-const RE_NOT_NAME = /[的了得很吗呢吧着过稱称]/;
+/** Characters of ordinary sentences that don't appear in names (他把这个字写坏了, 號稱第一, “字更難看”). */
+const RE_NOT_NAME = /[的了得很吗呢吧着过稱称更也都還还是不太真最又就才被把嗎過著]/;
 
 /**
  * Other names of an entry written in its content, found by simple rules (no tokens):
