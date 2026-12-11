@@ -76,6 +76,7 @@ const defaultSettings = Object.freeze({
     verifyBack: false,
     backProvider: 'free', // 'free' (Google/Bing) | 'ai'
     verifyCompare: false,
+    aliasFromContent: true, // also propose other names (자·호…) written in the entry content
     // diagnose
     diagRange: 'recent', // 'recent' | 'range' | 'all'
     diagMsgs: 100,
@@ -360,6 +361,87 @@ function entryContext(e) {
     // full: cap so a single giant entry still fits into one request
     const cap = Math.max(1000, clampInt(s.aiChunkChars, 3000, 100000, SPEED_DEFAULTS.aiChunkChars) - 2000);
     return text.length > cap ? `${text.slice(0, cap)} …(이하 생략)` : text;
+}
+
+// ---------- other names (courtesy names 字, art names 號, childhood names …) ----------
+const HAN = '㐀-䶿一-鿿豈-﫿';
+const ALIAS_KO_MARKERS = '자|호|아명|소자|소명|별호|별명|도호|시호|법명|표자';
+const ALIAS_HAN_MARKERS = '小字|表字|小名|幼名|字|號|号';
+const ALIAS_KIND = { 자: '자(字)', 표자: '자(字)', 字: '자(字)', 表字: '자(字)', 호: '호(號)', 별호: '호(號)', 도호: '호(號)', 號: '호(號)', 号: '호(號)',
+    아명: '아명', 소자: '아명', 소명: '아명', 小字: '아명', 小名: '아명', 幼名: '아명', 시호: '시호', 법명: '법명', 별명: '별명' };
+
+/**
+ * Other names of an entry written in its content, found by simple rules (no tokens):
+ *  "자는 맹덕(孟德)", "호: 와룡", "字孟德", "小字阿瞞", and "맹덕(孟德)" after a name we already know.
+ * Returns [{ t, kind }] for words that are not keywords yet.
+ */
+function extractAliases(e, knownNames) {
+    const text = String(e.content || '');
+    if (!text) return [];
+    const have = new Set([...(e.key || []), ...(e.keysecondary || [])].map(norm));
+    const names = new Set([...knownNames].map(norm).filter(Boolean));
+    const out = new Map();
+    const put = (t, kind) => {
+        t = cleanResult(t);
+        if (!t || t.length > 8 || have.has(norm(t)) || names.has(norm(t)) && have.has(norm(t))) return;
+        if (!out.has(norm(t))) out.set(norm(t), { t, kind });
+    };
+    // Korean markers: 자는 맹덕 / 자: 맹덕 / 자(字)는 맹덕(孟德)
+    const reKo = new RegExp(`(?:^|[\\s,.;·(\\[「『"'“‘])(${ALIAS_KO_MARKERS})\\s*(?:\\(\\s*[字號号]\\s*\\)\\s*)?(?:는|은|:|：|=)\\s*["'“‘「『]?([가-힣]{1,6}|[${HAN}]{1,6})(?:\\s*\\(\\s*([${HAN}]{1,6})\\s*\\))?`, 'g');
+    for (const m of text.matchAll(reKo)) {
+        const kind = ALIAS_KIND[m[1]] || m[1];
+        put(m[2], kind);
+        if (m[3]) put(m[3], kind);
+        names.add(norm(m[2]));
+    }
+    // Chinese markers: 字孟德 / 小字阿瞞 / 號臥龍
+    const reHan = new RegExp(`(${ALIAS_HAN_MARKERS})[\\s:：]*([${HAN}]{2,4})(?![${HAN}])|(${ALIAS_HAN_MARKERS})[\\s:：]*([${HAN}]{2})`, 'g');
+    for (const m of text.matchAll(reHan)) {
+        const marker = m[1] || m[3];
+        put(m[2] || m[4], ALIAS_KIND[marker] || marker);
+    }
+    // 맹덕(孟德): Chinese spelling right after a name we know (title, keywords, names found above)
+    const reParen = new RegExp(`([가-힣]{1,8})\\s*\\(\\s*([${HAN}]{1,8})\\s*\\)`, 'g');
+    for (const m of text.matchAll(reParen)) {
+        if (names.has(norm(m[1]))) put(m[2], '한자 표기');
+    }
+    return [...out.values()];
+}
+
+// ---------- Wikidata (free public data; only the searched name is sent) ----------
+const WD_API = 'https://www.wikidata.org/w/api.php';
+const WD_LANGS = { ko: 'ko', en: 'en', ja: 'ja', zh: 'zh-CN', 'zh-hans': 'zh-CN', 'zh-cn': 'zh-CN', 'zh-sg': 'zh-CN', 'zh-hant': 'zh-TW', 'zh-tw': 'zh-TW', 'zh-hk': 'zh-TW' };
+
+async function wdGet(params) {
+    const url = `${WD_API}?${new URLSearchParams({ ...params, format: 'json', origin: '*' })}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`위키데이터 응답 ${res.status}`);
+    return res.json();
+}
+/** Items whose name matches (up to 5), with label and description in Korean when there is one. */
+async function wdSearch(name) {
+    const lang = ({ hangul: 'ko', han: 'zh', kana: 'ja' })[scriptOf(name)] || 'en';
+    const r = await wdGet({ action: 'wbsearchentities', search: name, language: lang, uselang: 'ko', type: 'item', limit: '5' });
+    return (r.search || []).map((x) => ({ id: x.id, label: x.label || x.id, desc: x.description || '' }));
+}
+/** Labels and aliases of items, mapped to this extension's language codes: { Q123: [{t, lang}] }. */
+async function wdNames(ids) {
+    const out = {};
+    for (let i = 0; i < ids.length; i += 50) {
+        const r = await wdGet({ action: 'wbgetentities', ids: ids.slice(i, i + 50).join('|'), props: 'labels|aliases', languages: Object.keys(WD_LANGS).join('|') });
+        for (const [id, ent] of Object.entries(r.entities || {})) {
+            const seen = new Map();
+            const add = (lang, t) => {
+                const code = WD_LANGS[lang];
+                t = String(t || '').trim();
+                if (code && t && !seen.has(norm(t))) seen.set(norm(t), { t, lang: code });
+            };
+            for (const [lang, v] of Object.entries(ent.labels || {})) add(lang, v.value);
+            for (const [lang, list] of Object.entries(ent.aliases || {})) for (const v of list) add(lang, v.value);
+            out[id] = [...seen.values()];
+        }
+    }
+    return out;
 }
 
 // ---------- links between entries ----------
@@ -847,6 +929,15 @@ async function openTranslator(presetBook) {
 
     const secCb = el('input', { type: 'checkbox', checked: s.includeSecondary });
     secCb.addEventListener('change', () => { s.includeSecondary = secCb.checked; save(); });
+    const aliasCb = el('input', { type: 'checkbox', checked: s.aliasFromContent });
+    aliasCb.addEventListener('change', () => { s.aliasFromContent = aliasCb.checked; save(); });
+
+    // Wikidata lookup (button only; sends just the entry name to wikidata.org)
+    const wdBtn = el('div', { class: 'menu_button menu_button_icon', title: '엔트리 이름만 wikidata.org로 보내요. 본문은 안 보내요.' }, el('i', { class: 'fa-solid fa-book-atlas' }), el('span', { text: '위키데이터에서 찾기' }));
+    const wdStopBtn = el('div', { class: 'menu_button', text: '중지', style: 'display:none' });
+    const wdStatus = el('div', { class: 'wikt-status' });
+    const wdList = el('div', { class: 'wikt-preview' });
+    const wdApplyBtn = el('div', { class: 'menu_button menu_button_icon', style: 'display:none' }, el('i', { class: 'fa-solid fa-check' }), el('span', { text: '체크한 이름 키워드에 추가' }));
 
     const backCb = el('input', { type: 'checkbox', checked: s.verifyBack });
     backCb.addEventListener('change', () => { s.verifyBack = backCb.checked; save(); updateVisibility(); });
@@ -924,6 +1015,8 @@ async function openTranslator(presetBook) {
             LANGS.map((l, i) => el('label', {}, langBoxes[i], ` ${l.label}`))),
         el('div', { class: 'wikt-row' }, el('b', { text: '번역 방식' }), provSel),
         el('div', { class: 'wikt-row' }, el('label', {}, secCb, ' 보조 키워드(Optional Filter)도 번역')),
+        el('div', { class: 'wikt-row' }, el('label', {}, aliasCb, ' 본문에서 자·호 같은 다른 이름도 찾기 (토큰 0)'),
+            el('small', { class: 'wikt-note', text: '본문의 "자는 맹덕(孟德)", "호: 와룡", "字孟德", 이름 옆 괄호 속 한자 같은 표기를 규칙으로 찾아서 결과에 같이 보여줘요.' })),
         el('div', { class: 'wikt-row' }, el('b', { text: '검증' }),
             el('label', {}, backCb, ' 역번역 표시'), backSel),
         el('div', { class: 'wikt-row' }, el('b', { text: '' }), el('label', {}, cmpCb, cmpLabelText)),
@@ -935,6 +1028,14 @@ async function openTranslator(presetBook) {
         status,
         preview,
         el('div', { class: 'wikt-row' }, applyBtn, clearTransBtn),
+        el('details', { class: 'wikt-clean wikt-wd' },
+            el('summary', { text: '위키데이터에서 다른 이름 찾기 (자·호 등)' }),
+            el('small', { class: 'wikt-note', text: '실존 인물·지명이면 위키데이터(무료 공개 데이터)에 있는 이름과 별칭(자·호 포함)을 엔트리마다 보여주고, 이 엔트리 키워드와 월드인포 본문에 있는지 같이 알려줘요. 체크한 것만 추가돼요.' }),
+            el('small', { class: 'wikt-note', text: '엔트리 이름만 wikidata.org로 보내고 본문은 보내지 않아요. 창작 인물은 찾을 수 없어요. 범위(전체/선택)와 추가할 언어(+한국어)를 따라요.' }),
+            el('div', { class: 'wikt-row' }, wdBtn, wdStopBtn),
+            wdStatus,
+            wdList,
+            el('div', { class: 'wikt-row' }, wdApplyBtn)),
     );
 
     // ===== settings tab =====
@@ -1112,6 +1213,7 @@ async function openTranslator(presetBook) {
         status.textContent = '';
         renderPickList();
         clearDiag();
+        clearWD();
         refreshDiagBadge();
         await restoreFromCache();
         if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
@@ -1252,7 +1354,7 @@ async function openTranslator(presetBook) {
     // --- shared helpers ---
     function setBusy(b) {
         state.busy = b;
-        for (const x of [runBtn, applyBtn, quickBtn, aiDiagBtn, diagApplyBtn, cleanBtn, undoBtn, diagUndoBtn, clearTransBtn, clearDiagBtn]) x.classList.toggle('disabled', b);
+        for (const x of [runBtn, applyBtn, quickBtn, aiDiagBtn, diagApplyBtn, cleanBtn, undoBtn, diagUndoBtn, clearTransBtn, clearDiagBtn, wdBtn, wdApplyBtn]) x.classList.toggle('disabled', b);
         bookSel.disabled = b;
         const isJob = b && state.job && !state.job.done;
         stopBtn.style.display = isJob ? '' : 'none';
@@ -1333,7 +1435,17 @@ async function openTranslator(presetBook) {
             }
         }
         const total = [...need.values()].reduce((a, m) => a + m.size, 0);
-        if (!total) { toastr.info('번역이 필요한 키워드가 없어요. 이미 해당 언어로 되어 있어요.'); return; }
+        // other names written in the content (자·호…), no tokens; Chinese spellings only when a Chinese/Japanese target is chosen
+        const aliasesOf = new Map();
+        if (s.aliasFromContent) {
+            const wantHan = langs.some((l) => l.startsWith('zh') || l === 'ja');
+            for (const e of targets) {
+                const list = extractAliases(e, [entryTitle(e), titleKeyword(e), ...(e.key || [])])
+                    .filter((x) => wantHan || !RE_HAN.test(x.t));
+                if (list.length) aliasesOf.set(String(e.uid), list);
+            }
+        }
+        if (!total && !aliasesOf.size) { toastr.info('번역이 필요한 키워드가 없어요. 이미 해당 언어로 되어 있어요.'); return; }
 
         const provider = provSel.value;
         const freeProv = provider === 'ai' ? 'google' : provider;
@@ -1342,7 +1454,7 @@ async function openTranslator(presetBook) {
         const aiBack = s.verifyBack && s.backProvider === 'ai';
         // link context is built from the whole book (not just the selected entries), so relations outside the scope still help
         const makeLink = () => (s.aiLinked ? makeLinkContext(entriesOf(state.data)) : null);
-        if (aiMain || aiCompare || aiBack) {
+        if (total && (aiMain || aiCompare || aiBack)) {
             const uniq = new Set([...need.values()].flatMap((m) => [...m.keys()]));
             const langsUsed = [...need.keys()].filter((l) => need.get(l).size);
             const link = makeLink();
@@ -1363,10 +1475,11 @@ async function openTranslator(presetBook) {
         let other = null;
         const back = new Map();
         try {
-            if (aiMain) await aiTranslateNeed(need, phase('AI 번역 중', total), isCancelled, results, makeLink());
+            if (!total) { /* only other names from the content this time */ }
+            else if (aiMain) await aiTranslateNeed(need, phase('AI 번역 중', total), isCancelled, results, makeLink());
             else await freeTranslateNeed(provider, need, phase('번역 중', total), isCancelled, results);
 
-            if (s.verifyCompare && !isCancelled()) {
+            if (total && s.verifyCompare && !isCancelled()) {
                 await gap(aiMain ? 'free' : 'ai');
                 other = new Map();
                 if (aiMain) await freeTranslateNeed('google', need, phase('비교용 Google 번역 중', total), isCancelled, other);
@@ -1400,6 +1513,13 @@ async function openTranslator(presetBook) {
                         }
                     }
                 }
+                if (f === 'key') {
+                    for (const x of aliasesOf.get(String(e.uid)) || []) {
+                        if (seen.has(norm(x.t))) continue;
+                        seen.add(norm(x.t));
+                        adds.push({ t: x.t, src: '본문', lang: detectLang(x.t), alt: null, alias: x.kind });
+                    }
+                }
                 if (adds.length) row.adds[f] = adds;
             }
             if (Object.keys(row.adds).length) state.rows.push(row);
@@ -1410,6 +1530,7 @@ async function openTranslator(presetBook) {
         if (s.verifyBack && !isCancelled() && state.rows.length) {
             const byLang = new Map();
             for (const r of state.rows) for (const adds of Object.values(r.adds)) for (const a of adds) {
+                if (a.alias) continue; // found as written in the content, nothing to back-translate
                 const bl = detectLang(a.src);
                 if (!byLang.has(bl)) byLang.set(bl, new Set());
                 byLang.get(bl).add(a.t);
@@ -1430,6 +1551,7 @@ async function openTranslator(presetBook) {
                 }
             } catch (e) { reportError(e, '역번역 중단'); }
             for (const r of state.rows) for (const adds of Object.values(r.adds)) for (const a of adds) {
+                if (a.alias) continue;
                 a.back = back.get(`${detectLang(a.src)}\0${a.t}`) ?? null;
             }
         }
@@ -1452,6 +1574,7 @@ async function openTranslator(presetBook) {
     // Cross-check beats back-translation: if both methods agree, a mismatching back-translation
     // (e.g. romanized names like Cheongmyeong → 清明 → Qingming) is not a warning.
     function isSuspicious(a) {
+        if (a.alias) return false; // written as-is in the entry content
         if (a.mismatch && a.orig == null) return true; // compound/short keyword translations disagree
         if (a.alt != null) return !cmpOk(a);
         if (a.orig != null) return false;
@@ -1465,7 +1588,7 @@ async function openTranslator(presetBook) {
     }
 
     function renderChecks(adds, inp, onChange) {
-        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch);
+        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.alias);
         if (!anyCheck) return null;
         const box = el('div', { class: 'wikt-checks' });
         const refreshWarn = () => box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious));
@@ -1481,7 +1604,7 @@ async function openTranslator(presetBook) {
         };
         const makeChip = (a) => {
             const bad = isSuspicious(a);
-            const parts = [el('b', { text: a.t }), el('small', { class: 'wikt-src', text: ` ← ${a.src} · ${langLabel(a.lang)}` })];
+            const parts = [el('b', { text: a.t }), el('small', { class: 'wikt-src', text: a.alias ? ` ← 본문에 적힌 ${a.alias} · ${langLabel(a.lang)}` : ` ← ${a.src} · ${langLabel(a.lang)}` })];
             if (a.hits != null) parts.push(el('small', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: ` · 채팅 ${a.hits}회` }));
             if (a.unsure && a.orig == null) parts.push(el('small', { class: 'wikt-bad', text: ' · AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
             if (a.mismatch && a.orig == null) parts.push(el('small', { class: 'wikt-bad', text: ` · 연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
@@ -1591,6 +1714,141 @@ async function openTranslator(presetBook) {
     }
     undoBtn.addEventListener('click', onUndo);
     diagUndoBtn.addEventListener('click', onUndo);
+
+    // ===== Wikidata: show other names, let the user pick =====
+    let wdCancel = false;
+    let wdRows = [];
+    let wdNamesById = {};
+    wdStopBtn.addEventListener('click', () => { wdCancel = true; });
+    function clearWD() {
+        wdRows = [];
+        wdNamesById = {};
+        wdList.replaceChildren();
+        wdStatus.textContent = '';
+        wdApplyBtn.style.display = 'none';
+    }
+    const wdSearchName = (e) => titleKeyword(e).replace(/\s*[(（\[].*$/, '').trim() || (e.key || []).map((k) => String(k).trim()).find((k) => k && !isRegexKey(k)) || '';
+
+    function renderWD() {
+        wdList.replaceChildren();
+        const shownLangs = new Set(['ko', ...s.langs]);
+        const missing = [];
+        let pickable = 0;
+        for (const row of wdRows) {
+            if (!row.cands.length) { missing.push(row.name); continue; }
+            const e = state.data?.entries?.[row.uid];
+            if (!e) continue;
+            const item = el('div', { class: 'wikt-item' }, el('b', { text: row.title }));
+            if (row.cands.length > 1) {
+                item.append(el('small', { class: 'wikt-bad', text: `"${row.name}"(으)로 찾은 항목이 여러 개예요. 이 엔트리와 맞는 걸 골라 주세요.` }));
+                for (const cnd of row.cands) {
+                    const r = el('input', { type: 'radio', name: `wikt_wd_${row.uid}`, checked: row.pick === cnd.id });
+                    r.addEventListener('change', () => { if (r.checked) { row.pick = cnd.id; renderWD(); } });
+                    item.append(el('label', { class: 'wikt-diagrow' }, r, ' ', el('span', { text: cnd.label }),
+                        el('small', { class: 'wikt-src', text: cnd.desc ? ` — ${cnd.desc}` : ' — (설명 없음)' })));
+                }
+                if (row.pick) item.append(el('div', { class: 'menu_button wikt-swap', text: '선택 취소', onclick: () => { row.pick = null; renderWD(); } }));
+            }
+            const cand = row.cands.find((x) => x.id === row.pick);
+            if (cand) {
+                if (row.cands.length === 1) item.append(el('small', { class: 'wikt-src', text: `${cand.label}${cand.desc ? ` — ${cand.desc}` : ''}` }));
+                if (/^Q\d+$/.test(cand.id)) {
+                    item.append(el('a', { href: `https://www.wikidata.org/wiki/${cand.id}`, target: '_blank', rel: 'noopener noreferrer', class: 'wikt-src', text: '위키데이터에서 보기' }));
+                }
+                const have = new Set([...(e.key || []), ...(e.keysecondary || [])].map(norm));
+                const content = norm(e.content);
+                const names = (wdNamesById[cand.id] || []).filter((x) => shownLangs.has(x.lang));
+                if (!names.length) item.append(el('small', { class: 'wikt-src', text: '고른 언어로 적힌 이름이 없어요.' }));
+                row.items = [];
+                for (const x of names) {
+                    const inKeys = have.has(norm(x.t));
+                    const inContent = !!content && content.includes(norm(x.t));
+                    const cb = el('input', { type: 'checkbox', checked: !inKeys && inContent, disabled: inKeys });
+                    row.items.push({ ...x, cb, inKeys });
+                    if (!inKeys) pickable++;
+                    item.append(el('label', { class: 'wikt-diagrow' }, cb, ' ', el('b', { text: x.t }),
+                        el('small', { class: 'wikt-tag', text: langLabel(x.lang) }),
+                        el('small', { class: inKeys ? 'wikt-src' : inContent ? 'wikt-ok' : 'wikt-src',
+                            text: inKeys ? ' 이미 키워드에 있어요' : inContent ? ' 월드인포 본문에 있어요' : ' 월드인포 본문에는 없어요' })));
+                }
+            } else row.items = [];
+            wdList.append(item);
+        }
+        if (missing.length) {
+            wdList.append(el('small', { class: 'wikt-note', text: `위키데이터에 없는 엔트리 ${missing.length}개: ${missing.slice(0, 30).join(', ')}${missing.length > 30 ? ' …' : ''} (창작 인물이면 정상이에요)` }));
+        }
+        wdApplyBtn.style.display = pickable ? '' : 'none';
+    }
+
+    wdBtn.addEventListener('click', async () => {
+        if (blocked()) return;
+        if (!state.data) await loadBook();
+        const targets = translateTargets().map((e) => ({ e, name: wdSearchName(e) })).filter((x) => x.name);
+        if (!targets.length) { toastr.info('찾을 엔트리가 없어요. (범위/선택을 확인해 주세요)'); return; }
+        if (targets.length > 20) {
+            const ok = await c.Popup.show.confirm('위키데이터에서 찾기', `엔트리 ${targets.length}개의 이름을 wikidata.org에서 찾아요. 본문은 보내지 않아요.\n하나씩 찾느라 시간이 좀 걸려요. 진행할까요?`);
+            if (!ok) return;
+        }
+        wdCancel = false;
+        wdRows = [];
+        wdNamesById = {};
+        wdList.replaceChildren();
+        wdApplyBtn.style.display = 'none';
+        setBusy(true);
+        wdStopBtn.style.display = '';
+        try {
+            for (let i = 0; i < targets.length; i++) {
+                if (wdCancel || state.closed) break;
+                const { e, name } = targets[i];
+                wdStatus.textContent = `⏳ 위키데이터에서 찾는 중 ${i + 1}/${targets.length} — ${name}`;
+                const cands = await wdSearch(name);
+                wdRows.push({ uid: String(e.uid), title: entryTitle(e), name, cands, pick: cands.length === 1 ? cands[0].id : null, items: [] });
+                await sleep(150);
+            }
+            const ids = [...new Set(wdRows.flatMap((r) => r.cands.map((x) => x.id)))];
+            if (ids.length && !state.closed) {
+                wdStatus.textContent = '⏳ 이름과 별칭을 가져오는 중…';
+                wdNamesById = await wdNames(ids);
+            }
+            const found = wdRows.filter((r) => r.cands.length).length;
+            const multi = wdRows.filter((r) => r.cands.length > 1).length;
+            wdStatus.textContent = `${wdCancel ? '중지됨 — 지금까지: ' : ''}엔트리 ${wdRows.length}개 중 ${found}개를 찾았어요.` +
+                (multi ? ` 그중 ${multi}개는 후보가 여러 개라 맞는 걸 골라 주세요.` : '') + (found ? ' 추가할 이름을 체크하고 아래 버튼을 눌러 주세요.' : '');
+            renderWD();
+        } catch (e) {
+            wdStatus.textContent = '';
+            if (wdRows.length) renderWD();
+            reportError(e, '위키데이터 조회 실패');
+        } finally {
+            wdStopBtn.style.display = 'none';
+            setBusy(false);
+        }
+    });
+
+    wdApplyBtn.addEventListener('click', async () => {
+        if (blocked()) return;
+        const ops = [];
+        for (const row of wdRows) for (const x of row.items || []) {
+            if (x.cb.checked && !x.inKeys) ops.push({ uid: row.uid, f: 'key', op: 'add', k: x.t, lang: x.lang });
+        }
+        if (!ops.length) { toastr.info('체크한 이름이 없어요.'); return; }
+        setBusy(true);
+        try {
+            const res = await applyOps(state.book, ops);
+            state.data = res.data;
+            if (!res.added) { toastr.info('새로 추가할 키워드가 없어요. (이미 다 있어요)'); return; }
+            toastr.success(`엔트리 ${res.entries}개에 키워드 ${res.added}개를 추가했어요.`, state.book);
+            wdRows = [];
+            renderWD();
+            renderPickList();
+            refreshDiagBadge();
+            wdStatus.textContent = '추가 완료! 잘못됐으면 "마지막 작업 되돌리기"를 눌러주세요.';
+        } catch (e) {
+            reportError(e, '저장 실패');
+        } finally {
+            setBusy(false);
+        }
+    });
 
     // ===== diagnose =====
     function clearDiag() {
