@@ -1287,6 +1287,21 @@ async function openTranslator(presetBook) {
         return entriesOf(state.data).filter((e) =>
             !e.constant && (e.key || []).length && (state.scope === 'all' || state.picked.has(String(e.uid))));
     }
+    /** Translate targets: entries with only secondary keywords or no keywords at all are included too. */
+    function translateTargets() {
+        return entriesOf(state.data).filter((e) =>
+            !e.constant && (state.scope === 'all' || state.picked.has(String(e.uid))));
+    }
+    /** Entry title as a keyword, for entries that have no keywords ("# 여포", "[여포]" → "여포"). */
+    const titleKeyword = (e) => String(e.comment || '').replace(/^[\s#*\-]+/, '').replace(/^[\[(【「](.*)[\])】」]$/, '$1').trim();
+    /** Source words to translate for a field. An entry with no keywords uses its title, and the result goes to the primary keywords. */
+    function sourcesOf(e, f, fields) {
+        const hasAny = ['key', 'keysecondary'].some((x) => (e[x] || []).some((k) => String(k).trim()));
+        if (hasAny) return e[f] || [];
+        if (f !== 'key') return [];
+        const t = titleKeyword(e);
+        return t ? [t] : [];
+    }
     /** Pause between phases too, so a new phase's first request doesn't follow the last one instantly. */
     const gap = (kind) => sleep(kind === 'ai'
         ? clampInt(s.aiDelay, 0, 60000, SPEED_DEFAULTS.aiDelay)
@@ -1303,14 +1318,14 @@ async function openTranslator(presetBook) {
         if (!langs.length) { toastr.warning('추가할 언어를 하나 이상 골라주세요.'); return; }
         if (!state.data) await loadBook();
         const fields = s.includeSecondary ? ['key', 'keysecondary'] : ['key'];
-        const targets = targetEntries();
+        const targets = translateTargets();
         if (!targets.length) { toastr.info('번역할 엔트리가 없어요. (범위/선택을 확인해 주세요)'); return; }
 
         // unique (lang, keyword) jobs → first entry that uses it (for AI context)
         const need = new Map(langs.map((l) => [l, new Map()]));
         for (const e of targets) {
             for (const f of fields) {
-                for (const kw of e[f] || []) {
+                for (const kw of sourcesOf(e, f, fields)) {
                     const k = String(kw).trim();
                     if (!k || isRegexKey(k) || !RE_LETTER.test(k)) continue;
                     for (const l of langs) if (!alreadyInLang(k, l) && !need.get(l).has(k)) need.get(l).set(k, e);
@@ -1368,7 +1383,12 @@ async function openTranslator(presetBook) {
             for (const f of fields) {
                 const seen = new Set((e[f] || []).map(norm));
                 const adds = [];
-                for (const kw of e[f] || []) {
+                // keyword-less entry: its title becomes a keyword too, next to the translations
+                const fromTitle = f === 'key' && !['key', 'keysecondary'].some((x) => (e[x] || []).some((k) => String(k).trim()));
+                for (const t of fromTitle ? sourcesOf(e, f, fields) : []) {
+                    if (!seen.has(norm(t))) { seen.add(norm(t)); adds.push({ t, src: t, lang: detectLang(t), alt: null }); }
+                }
+                for (const kw of sourcesOf(e, f, fields)) {
                     const src = String(kw).trim();
                     for (const l of langs) {
                         for (const t0 of results.get(`${l}\0${src}`) || []) {
