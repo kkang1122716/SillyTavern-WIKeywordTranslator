@@ -1056,7 +1056,7 @@ async function openTranslator(presetBook) {
         const who = state.scope === 'pick' ? `선택한 엔트리 ${state.picked.size}개` : '전체 엔트리';
         const how = PROVIDER_CARDS[provSel.value]?.[0] + (provSel.value === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${s.aiContext === 'snippet' ? ` 앞 ${s.contentChars}자` : ''})` : '');
         runSum.replaceChildren(
-            el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.',
+            el('div', {}, el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.'),
             el('small', { class: 'wikt-note', text: [how, s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
     }
     cmpCb.addEventListener('change', () => { s.verifyCompare = cmpCb.checked; save(); updateVisibility(); });

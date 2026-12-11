@@ -172,7 +172,9 @@
 .wikt-rules { width: 100%; font-size: 0.9em; }
 .wikt-setrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .wikt-setlabel { flex: 0 1 260px; }
-.wikt-root select.wikt-inline-select { flex: 0 1 220px; }
+/* 220px only as a width inside rows; in a column (검증 box) flex-basis would become a 220px height */
+.wikt-row select.wikt-inline-select { flex: 0 1 220px; }
+.wikt-foldbody > select.text_pole { flex: none; width: 100%; margin: 0; }
 .wikt-diagrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; cursor: pointer; padding-left: 4px; word-break: break-all; }
 .wikt-op-add { color: var(--wikt-ok); font-weight: bold; white-space: nowrap; }
 .wikt-op-del { color: var(--wikt-bad); font-weight: bold; white-space: nowrap; }
