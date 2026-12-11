@@ -47,6 +47,13 @@ const AI_CONTEXTS = {
     snippet: '본문 일부',
     full: '월드인포 전문',
 };
+const AI_CONTEXT_SHORT = { keywords: '키워드만', snippet: '본문 일부', full: '전문' };
+const PROVIDER_CARDS = {
+    google: ['Google 번역', '무료 · 토큰 0'],
+    bing: ['Bing 번역', '무료 · 토큰 0'],
+    ai: ['AI 번역', '토큰 사용'],
+};
+const UI_THEMES = { auto: '기본', light: '라이트', dark: '다크' };
 
 const AI_SYSTEM = 'You are a precise translation engine for roleplay lorebook keywords. Output only valid JSON.';
 const AI_SYSTEM_DIAG = 'You analyze roleplay text against lorebook entries. Output only valid JSON.';
@@ -90,6 +97,7 @@ const defaultSettings = Object.freeze({
     cleanScope: 'added',
     ...SPEED_DEFAULTS,
     wiButton: true,
+    uiTheme: 'auto',    // 'auto' (follow SillyTavern theme) | 'light' | 'dark'
     // server-side data
     undoLog: [],        // [{time, book, added:{uid:{f:[w]}}, removed:{uid:{f:[w]}}}]
     addedReg: {},       // {book: {"uid:f": {word: lang}}}
@@ -361,6 +369,23 @@ function entryContext(e) {
     // full: cap so a single giant entry still fits into one request
     const cap = Math.max(1000, clampInt(s.aiChunkChars, 3000, 100000, SPEED_DEFAULTS.aiChunkChars) - 2000);
     return text.length > cap ? `${text.slice(0, cap)} …(이하 생략)` : text;
+}
+
+/** Text split into nodes with the given words wrapped in <mark> (text nodes only, no HTML). */
+function markTerms(text, terms) {
+    const list = [...terms].filter(Boolean).sort((a, b) => b.length - a.length).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!list.length) return [text];
+    const re = new RegExp(list.join('|'), 'gi');
+    const out = [];
+    let last = 0;
+    for (const m of text.matchAll(re)) {
+        if (!m[0]) continue;
+        if (m.index > last) out.push(text.slice(last, m.index));
+        out.push(el('mark', { text: m[0] }));
+        last = m.index + m[0].length;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
 }
 
 // ---------- other names (courtesy names 字, art names 號, childhood names …) ----------
@@ -908,6 +933,9 @@ async function openTranslator(presetBook) {
 
     const scopeAll = el('input', { type: 'radio', name: 'wikt_scope', value: 'all', checked: true });
     const scopePick = el('input', { type: 'radio', name: 'wikt_scope', value: 'pick' });
+    const scopeSeg = el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': '범위' },
+        el('label', {}, scopeAll, el('span', { text: '전체 엔트리' })),
+        el('label', {}, scopePick, el('span', { text: '골라서' })));
     const filterInput = el('input', { class: 'text_pole', type: 'search', placeholder: '엔트리 검색' });
     const pickList = el('div', { class: 'wikt-picklist' });
     const pickCount = el('small', {});
@@ -920,17 +948,23 @@ async function openTranslator(presetBook) {
 
     const langBoxes = LANGS.map((l) => {
         const cb = el('input', { type: 'checkbox', value: l.code, checked: s.langs.includes(l.code) });
-        cb.addEventListener('change', () => { s.langs = langBoxes.filter((x) => x.checked).map((x) => x.value); save(); });
+        cb.addEventListener('change', () => { s.langs = langBoxes.filter((x) => x.checked).map((x) => x.value); save(); updateVisibility(); });
         return cb;
     });
 
     const provSel = el('select', { class: 'text_pole' }, Object.entries(PROVIDERS).map(([k, v]) => el('option', { value: k, text: v })));
     provSel.value = s.provider;
+    // provider as option cards; the (detached) select keeps holding the value the rest of the code reads
+    const provCards = Object.entries(PROVIDER_CARDS).map(([k, [name, cost]]) => {
+        const r = el('input', { type: 'radio', name: 'wikt_prov', value: k, checked: provSel.value === k });
+        r.addEventListener('change', () => { if (r.checked) { provSel.value = k; provSel.dispatchEvent(new Event('change')); } });
+        return el('label', { class: 'wikt-optcard' }, r, el('span', { class: 'wikt-optname', text: name }), el('small', { class: 'wikt-tag', text: cost }));
+    });
 
     const secCb = el('input', { type: 'checkbox', checked: s.includeSecondary });
-    secCb.addEventListener('change', () => { s.includeSecondary = secCb.checked; save(); });
+    secCb.addEventListener('change', () => { s.includeSecondary = secCb.checked; save(); updateVisibility(); });
     const aliasCb = el('input', { type: 'checkbox', checked: s.aliasFromContent });
-    aliasCb.addEventListener('change', () => { s.aliasFromContent = aliasCb.checked; save(); });
+    aliasCb.addEventListener('change', () => { s.aliasFromContent = aliasCb.checked; save(); updateVisibility(); });
 
     // Wikidata lookup (button only; sends just the entry name to wikidata.org)
     const wdBtn = el('div', { class: 'menu_button menu_button_icon', title: '엔트리 이름만 wikidata.org로 보내요. 본문은 안 보내요.' }, el('i', { class: 'fa-solid fa-book-atlas' }), el('span', { text: '위키데이터에서 찾기' }));
@@ -956,33 +990,37 @@ async function openTranslator(presetBook) {
     const ctxRadios = Object.entries(AI_CONTEXTS).map(([k, label]) => {
         const r = el('input', { type: 'radio', name: 'wikt_ctx', value: k, checked: s.aiContext === k });
         r.addEventListener('change', () => { if (r.checked) { s.aiContext = k; save(); updateVisibility(); } });
-        return el('label', {}, r, ` ${label}`);
+        return el('label', { title: label }, r, el('span', { text: AI_CONTEXT_SHORT[k] }));
     });
     const snippetNum = el('input', { class: 'text_pole wikt-num', type: 'number', min: 50, max: 5000, step: 50, value: s.contentChars });
-    snippetNum.addEventListener('input', () => { s.contentChars = clampInt(snippetNum.value, 50, 5000, 300); save(); });
+    snippetNum.addEventListener('input', () => { s.contentChars = clampInt(snippetNum.value, 50, 5000, 300); save(); updateVisibility(); });
     snippetNum.addEventListener('change', () => { snippetNum.value = s.contentChars; });
-    const snippetBox = el('span', { class: 'wikt-inline' }, '앞 ', snippetNum, '자');
+    const snippetBox = el('span', { class: 'wikt-inline' }, '본문 앞 ', snippetNum, '자까지');
     const ctxNote = el('small', { class: 'wikt-note' });
     const linkCb = el('input', { type: 'checkbox', checked: s.aiLinked });
-    linkCb.addEventListener('change', () => { s.aiLinked = linkCb.checked; save(); });
+    linkCb.addEventListener('change', () => { s.aiLinked = linkCb.checked; save(); updateVisibility(); });
     const ctxBox = el('div', { class: 'wikt-ctxbox' },
-        el('div', { class: 'wikt-row' }, el('b', { text: 'AI에게 보낼 정보' }), ctxRadios[0], ctxRadios[1], snippetBox, ctxRadios[2]),
+        el('div', { class: 'wikt-label', text: 'AI에게 보낼 정보' }),
+        el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': 'AI에게 보낼 정보' }, ctxRadios),
+        snippetBox,
         ctxNote,
-        el('div', { class: 'wikt-row' }, el('label', {}, linkCb, ' 엔트리 연결 고려'),
-            el('small', { class: 'wikt-note', text: '로어북 전체 목록 + 이 엔트리가 언급하는 다른 엔트리 + 이미 정한 번역을 같이 보내서, 서로 연결된 이름을 일관되게 번역해요 (예: 화산 → 华山이면 화산파 → 华山派). 많이 언급되는 엔트리부터 번역해요. 요청마다 목록이 붙어서 토큰이 조금 늘어요.' })));
-    const hintBox = el('div', { class: 'wikt-hint' }, el('small', { text: 'AI에게 줄 세계관 메모 (선택)' }), hintArea);
+        el('label', { class: 'wikt-check' }, linkCb, el('span', {}, el('span', { text: '엔트리 연결 고려' }),
+            el('small', { class: 'wikt-note', text: '로어북 전체 목록 + 이 엔트리가 언급하는 다른 엔트리 + 이미 정한 번역을 같이 보내서, 서로 연결된 이름을 일관되게 번역해요 (예: 화산 → 华山이면 화산파 → 华山派). 많이 언급되는 엔트리부터 번역해요. 요청마다 목록이 붙어서 토큰이 조금 늘어요.' }))));
+    hintArea.addEventListener('input', () => updateVisibility());
+    const hintBox = el('div', { class: 'wikt-hint' }, el('div', { class: 'wikt-label', text: '세계관 메모 (선택)' }), hintArea);
     const aiInfo = el('small', { class: 'wikt-note' });
 
     const status = el('div', { class: 'wikt-status' });
-    const runBtn = el('div', { class: 'menu_button menu_button_icon' }, el('i', { class: 'fa-solid fa-magnifying-glass' }), el('span', { text: '스캔 & 번역' }));
+    const runBtn = el('div', { class: 'menu_button menu_button_icon wikt-primary' }, el('i', { class: 'fa-solid fa-magnifying-glass' }), el('span', { text: '스캔 & 번역' }));
     const stopBtn = el('div', { class: 'menu_button', text: '중지', style: 'display:none' });
-    const undoBtn = el('div', { class: 'menu_button menu_button_icon', title: '마지막 작업(추가/삭제)을 취소해요. 창을 닫거나 새로고침해도 기록이 남아요.' }, el('i', { class: 'fa-solid fa-rotate-left' }), el('span', { text: '마지막 작업 되돌리기' }));
+    const undoBtn = el('div', { class: 'menu_button menu_button_icon', title: '마지막 작업(추가/삭제)을 취소해요. 창을 닫거나 새로고침해도 기록이 남아요.' }, el('i', { class: 'fa-solid fa-rotate-left' }), el('span', { text: '되돌리기' }));
 
     const preview = el('div', { class: 'wikt-preview' });
-    const applyBtn = el('div', { class: 'menu_button menu_button_icon wikt-apply', style: 'display:none' }, el('i', { class: 'fa-solid fa-check' }), el('span', { text: '체크한 항목 적용' }));
+    const applyBtn = el('div', { class: 'menu_button menu_button_icon wikt-apply wikt-primary', style: 'display:none' }, el('i', { class: 'fa-solid fa-check' }), el('span', { text: '체크한 항목 적용' }));
     const clearTransBtn = el('div', { class: 'menu_button menu_button_icon', style: 'display:none', title: '저장된 번역 결과(미리보기)를 지워요. 로어북은 안 바뀌어요.' }, el('i', { class: 'fa-solid fa-eraser' }), el('span', { text: '결과 지우기' }));
 
     function updateVisibility() {
+        updateSummaries();
         const otherIsAI = provSel.value !== 'ai';
         cmpLabelText.textContent = otherIsAI
             ? ' 교차 비교: AI 번역과 비교해서 다른 것만 ⚠️ (AI 토큰 소모)'
@@ -1002,40 +1040,88 @@ async function openTranslator(presetBook) {
                 full: '엔트리 내용 전체를 보내요. 가장 정확하지만 토큰이 가장 많이 들어요. (본문은 AI 연결로만 가고 구글/빙으로는 절대 안 가요)',
             })[s.aiContext];
     }
+    // one-line summaries shown on folded sections and above the run button
+    const aiFoldSum = el('small', { class: 'wikt-foldsum' });
+    const verifyFoldSum = el('small', { class: 'wikt-foldsum' });
+    const runSum = el('div', { class: 'wikt-runsum' });
+    function updateSummaries() {
+        const aiTranslates = provSel.value === 'ai' || (s.verifyCompare && provSel.value !== 'ai');
+        aiFoldSum.textContent = aiTranslates
+            ? [AI_CONTEXT_SHORT[s.aiContext] + (s.aiContext === 'snippet' ? ` 앞 ${s.contentChars}자` : ''),
+                `연결 고려 ${s.aiLinked ? '켬' : '끔'}`, s.aiHint.trim() ? '메모 있음' : null].filter(Boolean).join(' · ')
+            : 'AI 번역이나 AI 교차 비교를 쓸 때만 적용돼요';
+        verifyFoldSum.textContent = [s.verifyBack ? `역번역 ${s.backProvider === 'ai' ? 'AI' : '무료'}` : '역번역 끔',
+            `교차 비교 ${s.verifyCompare ? '켬' : '끔'}`].join(' · ');
+        const langs = LANGS.filter((l) => s.langs.includes(l.code)).map((l) => l.label.replace('중국어 ', ''));
+        const who = state.scope === 'pick' ? `선택한 엔트리 ${state.picked.size}개` : '전체 엔트리';
+        const how = PROVIDER_CARDS[provSel.value]?.[0] + (provSel.value === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${s.aiContext === 'snippet' ? ` 앞 ${s.contentChars}자` : ''})` : '');
+        runSum.replaceChildren(
+            el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.',
+            el('small', { class: 'wikt-note', text: [how, s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
+    }
     cmpCb.addEventListener('change', () => { s.verifyCompare = cmpCb.checked; save(); updateVisibility(); });
     provSel.addEventListener('change', () => { s.provider = provSel.value; save(); updateVisibility(); });
 
+    const step = (n, title, ...children) => el('section', { class: 'wikt-step' },
+        el('div', { class: 'wikt-rail', 'aria-hidden': 'true' }, el('span', { class: 'wikt-stepnum', text: String(n) })),
+        el('div', { class: 'wikt-stepbody' }, el('h4', { class: 'wikt-steptitle', text: title }), ...children));
+    const fold = (title, sum, ...children) => el('details', { class: 'wikt-fold' },
+        el('summary', {}, el('span', { class: 'wikt-foldtitle', text: title }), sum),
+        el('div', { class: 'wikt-foldbody' }, ...children));
+
+    // result filter: all / only the ones that need a look
+    const filterAll = el('input', { type: 'radio', name: 'wikt_rfilter', value: 'all', checked: true });
+    const filterWarn = el('input', { type: 'radio', name: 'wikt_rfilter', value: 'warn' });
+    const filterAllText = el('span', { text: '전체' });
+    const filterWarnText = el('span', { text: '확인 필요만' });
+    const applyFilter = () => preview.classList.toggle('wikt-only-warn', filterWarn.checked);
+    filterAll.addEventListener('change', applyFilter);
+    filterWarn.addEventListener('change', applyFilter);
+    function updateResultCounts() {
+        const warn = preview.querySelectorAll('.wikt-item.has-warn').length;
+        filterAllText.textContent = `전체 ${state.rows.length}`;
+        filterWarnText.textContent = `확인 필요 ${warn}`;
+    }
+    const resultsSec = el('div', { class: 'wikt-results', style: 'display:none' },
+        step(5, '결과 확인',
+            el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': '결과 보기' },
+                el('label', {}, filterAll, filterAllText), el('label', {}, filterWarn, filterWarnText)),
+            preview),
+        el('div', { class: 'wikt-bar' }, clearTransBtn, applyBtn));
+
     const tabTranslate = el('div', { class: 'wikt-tab' },
-        el('div', { class: 'wikt-row' }, el('b', { text: '로어북' }), bookSel),
-        el('div', { class: 'wikt-row' }, el('b', { text: '범위' }),
-            el('label', {}, scopeAll, ' 전체 엔트리'),
-            el('label', {}, scopePick, ' 선택한 엔트리만')),
-        pickBox,
-        el('div', { class: 'wikt-row' }, el('b', { text: '추가할 언어' }),
-            LANGS.map((l, i) => el('label', {}, langBoxes[i], ` ${l.label}`))),
-        el('div', { class: 'wikt-row' }, el('b', { text: '번역 방식' }), provSel),
-        el('div', { class: 'wikt-row' }, el('label', {}, secCb, ' 보조 키워드(Optional Filter)도 번역')),
-        el('div', { class: 'wikt-row' }, el('label', {}, aliasCb, ' 본문에서 자·호 같은 다른 이름도 찾기 (토큰 0)'),
-            el('small', { class: 'wikt-note', text: '본문의 "자는 맹덕(孟德)", "호: 와룡", "字孟德", 이름 옆 괄호 속 한자 같은 표기를 규칙으로 찾아서 결과에 같이 보여줘요.' })),
-        el('div', { class: 'wikt-row' }, el('b', { text: '검증' }),
-            el('label', {}, backCb, ' 역번역 표시'), backSel),
-        el('div', { class: 'wikt-row' }, el('b', { text: '' }), el('label', {}, cmpCb, cmpLabelText)),
-        ctxBox,
-        hintBox,
-        aiInfo,
-        el('small', { class: 'wikt-note', text: '항상 켜짐(파란불) 엔트리와 정규식(/.../) 키워드는 건너뛰어요. 로어북과 범위(전체/선택)는 진단 탭에도 똑같이 적용돼요.' }),
-        el('div', { class: 'wikt-row' }, runBtn, stopBtn, undoBtn),
+        el('div', { class: 'wikt-config' },
+            step(1, '어떤 엔트리를',
+                el('div', { class: 'wikt-label', text: '로어북' }), bookSel,
+                scopeSeg,
+                pickBox,
+                el('label', { class: 'wikt-check' }, secCb, el('span', { text: '보조 키워드(Optional Filter)도 번역' })),
+                el('label', { class: 'wikt-check' }, aliasCb, el('span', {}, el('span', { text: '본문에서 자·호 같은 다른 이름도 찾기 (토큰 0)' }),
+                    el('small', { class: 'wikt-note', text: '"자는 맹덕(孟德)", "호: 와룡", "字孟德", 이름 옆 괄호 속 한자 같은 표기를 규칙으로 찾아서 결과에 같이 보여줘요.' }))),
+                el('small', { class: 'wikt-note', text: '항상 켜짐(파란불) 엔트리와 정규식(/.../) 키워드는 건너뛰어요. 로어북과 범위(전체/선택)는 진단 탭에도 똑같이 적용돼요.' })),
+            step(2, '어떤 언어를 더할까요',
+                el('div', { class: 'wikt-chips' }, LANGS.map((l, i) => el('label', { class: 'wikt-chipsel' }, langBoxes[i], el('span', { text: l.label }))))),
+            step(3, '어떻게 번역할까요',
+                el('div', { class: 'wikt-optcards', role: 'radiogroup', 'aria-label': '번역 방식' }, provCards),
+                fold('AI 옵션', aiFoldSum, ctxBox, hintBox, aiInfo)),
+            step(4, '확인하고 실행',
+                fold('검증', verifyFoldSum,
+                    el('label', { class: 'wikt-check' }, backCb, el('span', { text: '역번역으로 확인' })), backSel,
+                    el('label', { class: 'wikt-check' }, cmpCb, cmpLabelText)),
+                runSum),
+            el('div', { class: 'wikt-bar' }, undoBtn, stopBtn, runBtn)),
         status,
-        preview,
-        el('div', { class: 'wikt-row' }, applyBtn, clearTransBtn),
-        el('details', { class: 'wikt-clean wikt-wd' },
-            el('summary', { text: '위키데이터에서 다른 이름 찾기 (자·호 등)' }),
-            el('small', { class: 'wikt-note', text: '실존 인물·지명이면 위키데이터(무료 공개 데이터)에 있는 이름과 별칭(자·호 포함)을 엔트리마다 보여주고, 이 엔트리 키워드와 월드인포 본문에 있는지 같이 알려줘요. 체크한 것만 추가돼요.' }),
-            el('small', { class: 'wikt-note', text: '엔트리 이름만 wikidata.org로 보내고 본문은 보내지 않아요. 창작 인물은 찾을 수 없어요. 범위(전체/선택)와 추가할 언어(+한국어)를 따라요.' }),
-            el('div', { class: 'wikt-row' }, wdBtn, wdStopBtn),
-            wdStatus,
-            wdList,
-            el('div', { class: 'wikt-row' }, wdApplyBtn)),
+        resultsSec,
+        el('details', { class: 'wikt-fold wikt-wd' },
+            el('summary', {}, el('span', { class: 'wikt-foldtitle', text: '위키데이터에서 다른 이름 찾기' }),
+                el('small', { class: 'wikt-foldsum', text: '자·호 등 · 실존 인물만 · 버튼 눌렀을 때만' })),
+            el('div', { class: 'wikt-foldbody' },
+                el('small', { class: 'wikt-note', text: '실존 인물·지명이면 위키데이터(무료 공개 데이터)에 있는 이름과 별칭(자·호 포함)을 엔트리마다 보여주고, 이 엔트리 키워드와 월드인포 본문에 있는지 같이 알려줘요. 체크한 것만 추가돼요.' }),
+                el('small', { class: 'wikt-note', text: '엔트리 이름만 wikidata.org로 보내고 본문은 보내지 않아요. 창작 인물은 찾을 수 없어요. 1단계 범위와 2단계 언어(+한국어)를 따라요.' }),
+                el('div', { class: 'wikt-row' }, wdBtn, wdStopBtn),
+                wdStatus,
+                wdList,
+                el('div', { class: 'wikt-row' }, wdApplyBtn))),
     );
 
     // ===== settings tab =====
@@ -1194,8 +1280,24 @@ async function openTranslator(presetBook) {
     tabBtnD.addEventListener('click', () => showTab('d'));
     tabBtnS.addEventListener('click', () => showTab('s'));
 
+    // theme: 기본 follows SillyTavern's theme, 라이트/다크 override its colors inside this window only
+    const themeRadios = Object.entries(UI_THEMES).map(([k, label]) => {
+        const r = el('input', { type: 'radio', name: 'wikt_theme', value: k, checked: (s.uiTheme || 'auto') === k });
+        r.addEventListener('change', () => { if (r.checked) { s.uiTheme = k; save(); applyTheme(); } });
+        return el('label', { title: k === 'auto' ? '실리태번 테마를 따라가요' : `${label} 모드` }, r, el('span', { text: label }));
+    });
+    function applyTheme() {
+        const theme = s.uiTheme || 'auto';
+        for (const n of [root, root.closest('.popup')]) {
+            if (!n) continue;
+            n.classList.add('wikt-themed');
+            n.dataset.wiktTheme = theme;
+        }
+    }
     const root = el('div', { class: 'wikt-root' },
-        el('h3', { text: '월드인포 키워드 번역' }),
+        el('div', { class: 'wikt-head' },
+            el('h3', { text: '월드인포 키워드 번역' }),
+            el('div', { class: 'wikt-seg wikt-seg-sm', role: 'radiogroup', 'aria-label': '화면 테마' }, themeRadios)),
         el('div', { class: 'wikt-tabs' }, tabBtnT, tabBtnD, tabBtnS),
         tabTranslate,
         tabDiag,
@@ -1220,7 +1322,7 @@ async function openTranslator(presetBook) {
     }
 
     // --- last results cache (per book, server file) ---
-    const plainRows = () => state.rows.map((r) => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null }));
+    const plainRows = () => state.rows.map((r) => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null, seen: r.seen || null }));
     const plainDiag = (d) => ({ rows: (d?.rows || []).map((r) => ({ ...r, items: r.items.map(({ cb, ...it }) => it) })) });
     const stamp = (t) => new Date(t).toLocaleString();
     function persistTranslate() {
@@ -1492,7 +1594,7 @@ async function openTranslator(presetBook) {
         // build proposals
         state.rows = [];
         for (const e of targets) {
-            const row = { uid: String(e.uid), title: entryTitle(e), adds: {} };
+            const row = { uid: String(e.uid), title: entryTitle(e), adds: {}, seen: { mode: total && (aiMain || aiCompare) ? s.aiContext : 'none', chars: s.contentChars } };
             for (const f of fields) {
                 const seen = new Set((e[f] || []).map(norm));
                 const adds = [];
@@ -1591,7 +1693,7 @@ async function openTranslator(presetBook) {
         const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.alias);
         if (!anyCheck) return null;
         const box = el('div', { class: 'wikt-checks' });
-        const refreshWarn = () => box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious));
+        const refreshWarn = () => { box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious)); updateResultCounts(); };
         // swap to an alternative, remembering the first original so it can always be restored
         const swapTo = (a, chip, to) => {
             if (a.orig == null) a.orig = a.t;
@@ -1604,28 +1706,33 @@ async function openTranslator(presetBook) {
         };
         const makeChip = (a) => {
             const bad = isSuspicious(a);
-            const parts = [el('b', { text: a.t }), el('small', { class: 'wikt-src', text: a.alias ? ` ← 본문에 적힌 ${a.alias} · ${langLabel(a.lang)}` : ` ← ${a.src} · ${langLabel(a.lang)}` })];
-            if (a.hits != null) parts.push(el('small', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: ` · 채팅 ${a.hits}회` }));
-            if (a.unsure && a.orig == null) parts.push(el('small', { class: 'wikt-bad', text: ' · AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
-            if (a.mismatch && a.orig == null) parts.push(el('small', { class: 'wikt-bad', text: ` · 연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
+            const meta = [el('span', { class: 'wikt-src', text: a.alias ? `← 본문에 적힌 ${a.alias}` : `← ${a.src}` })];
+            const acts = [];
+            if (a.hits != null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
+            if (a.unsure && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: 'AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
+            if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
             // back-translation belongs to the original text; hide it while a swapped value is shown
-            if (a.back != null && a.orig == null) parts.push(el('small', { class: backOk(a) ? 'wikt-ok' : (bad ? 'wikt-bad' : 'wikt-src'), text: ` · 역번역: ${a.back || '(없음)'}` }));
+            if (a.back != null && a.orig == null) meta.push(el('span', { class: backOk(a) ? 'wikt-ok' : (bad ? 'wikt-bad' : 'wikt-src'), text: `역번역: ${a.back || '(없음)'}` }));
             let chip;
             if (a.alt != null) {
                 const label = provSel.value === 'ai' ? 'Google' : 'AI';
-                if (cmpOk(a)) parts.push(el('small', { class: 'wikt-ok', text: ` · ${label}도 같음` }));
+                if (cmpOk(a)) meta.push(el('span', { class: 'wikt-ok', text: `${label}도 같음` }));
                 else {
-                    parts.push(el('small', { class: 'wikt-bad', text: ` · ${label}: ${a.alt.join(' / ') || '(없음)'}` }));
+                    meta.push(el('span', { class: 'wikt-bad', text: `${label}: ${a.alt.join(' / ') || '(없음)'}` }));
                     for (const alt of a.alt.slice(0, 2)) {
-                        parts.push(el('span', { class: 'menu_button wikt-swap', text: `→ ${alt} 사용`, onclick: () => swapTo(a, chip, alt) }));
+                        acts.push(el('span', { class: 'menu_button wikt-swap', text: `${alt}(으)로 바꾸기`, onclick: () => swapTo(a, chip, alt) }));
                     }
                 }
             }
             if (a.orig != null) {
-                parts.push(el('small', { class: 'wikt-src', text: ` · 원래: ${a.orig}` }));
-                parts.push(el('span', { class: 'menu_button wikt-swap', text: `↩ 원래대로 (${a.orig})`, onclick: () => swapTo(a, chip, a.orig) }));
+                meta.push(el('span', { class: 'wikt-src', text: `원래: ${a.orig}` }));
+                acts.push(el('span', { class: 'menu_button wikt-swap', text: `↩ 원래대로 (${a.orig})`, onclick: () => swapTo(a, chip, a.orig) }));
             }
-            chip = el('div', { class: `wikt-chip ${bad ? 'is-bad' : 'is-ok'}` }, bad ? '⚠️ ' : '✔ ', parts);
+            chip = el('div', { class: `wikt-chip ${bad ? 'is-bad' : 'is-ok'}` },
+                el('div', { class: 'wikt-chiphead' }, el('span', { class: bad ? 'wikt-bad' : 'wikt-ok', text: bad ? '⚠️' : '✔' }),
+                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: langLabel(a.lang) })),
+                el('small', { class: 'wikt-chipmeta' }, meta),
+                acts.length ? el('div', { class: 'wikt-chipacts' }, acts) : null);
             return chip;
         };
         for (const a of adds) box.append(makeChip(a));
@@ -1637,6 +1744,7 @@ async function openTranslator(presetBook) {
         const has = state.rows.length > 0;
         applyBtn.style.display = has ? '' : 'none';
         clearTransBtn.style.display = has ? '' : 'none';
+        resultsSec.style.display = has ? '' : 'none';
         if (!has) return;
         const master = el('input', { type: 'checkbox', checked: state.rows.every((r) => r.checked !== false) });
         master.addEventListener('change', () => {
@@ -1651,8 +1759,9 @@ async function openTranslator(presetBook) {
             r.cb = cb;
             r.inputs = {};
             const item = el('div', { class: 'wikt-item' },
-                el('label', {}, cb, ' ', el('b', { text: r.title })),
-                el('small', { class: 'wikt-keys', text: `기존: ${(e?.key || []).join(', ')}` }));
+                el('label', { class: 'wikt-itemhead' }, cb, el('b', { text: r.title })),
+                seenBox(e, r),
+                el('small', { class: 'wikt-keys', text: `기존 키워드: ${(e?.key || []).join(', ') || '없음'}` }));
             for (const [f, adds] of Object.entries(r.adds)) {
                 const inp = el('input', { class: 'text_pole', type: 'text', value: r.value?.[f] ?? adds.map((a) => a.t).join(', ') });
                 const remember = () => { (r.value ??= {})[f] = inp.value; persistTranslate(); };
@@ -1665,6 +1774,33 @@ async function openTranslator(presetBook) {
             if (Object.values(r.adds).flat().some(isSuspicious)) item.classList.add('has-warn');
             preview.append(item);
         }
+        updateResultCounts();
+        applyFilter();
+    }
+
+    /** The entry text next to its proposals, with the names we looked for marked, so they're easy to compare. */
+    function seenBox(e, r) {
+        const text = String(e?.content || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+        if (!text) return el('small', { class: 'wikt-note', text: '본문 없음' });
+        const mode = r.seen?.mode || 'none';
+        const n = r.seen?.chars || s.contentChars;
+        const label = mode === 'full' ? 'AI가 읽은 본문 (전문)'
+            : mode === 'snippet' ? `AI가 읽은 본문 (앞 ${n}자)`
+                : mode === 'keywords' ? `본문 앞 ${n}자 · AI에게는 안 보냈어요`
+                    : `본문 앞 ${n}자 · 번역기에는 안 보냈어요`;
+        const terms = [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
+            .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
+        const quote = el('div', { class: 'wikt-quote' });
+        const short = mode === 'full' ? text : text.slice(0, n);
+        const show = (full) => {
+            quote.replaceChildren(...markTerms(full ? text : short, terms));
+            if (!full && short.length < text.length) quote.append(' …');
+        };
+        show(false);
+        const more = short.length < text.length
+            ? el('span', { class: 'menu_button wikt-swap', text: '전체 보기', onclick: () => { const full = more.textContent === '전체 보기'; show(full); more.textContent = full ? '접기' : '전체 보기'; } })
+            : null;
+        return el('details', { class: 'wikt-seen', open: true }, el('summary', { text: label }), quote, more);
     }
 
     clearTransBtn.addEventListener('click', () => {
@@ -2125,6 +2261,9 @@ async function openTranslator(presetBook) {
 
     await loadBook();
     updateVisibility();
+    applyTheme();
+    requestAnimationFrame(applyTheme); // the popup frame exists once the popup is shown
+    setTimeout(applyTheme, 50);
     await c.callGenericPopup(root, c.POPUP_TYPE.TEXT, '', {
         wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, okButton: '닫기',
         // Closing while a job runs: ask whether to keep it going in the background or stop it.
