@@ -77,7 +77,7 @@ export function buildResults(ui) {
             }
             chip = el('div', { class: `wikt-chip ${bad ? 'is-bad' : 'is-ok'}` },
                 el('div', { class: 'wikt-chiphead' }, el('span', { class: bad ? 'wikt-bad' : 'wikt-ok', text: bad ? '⚠️' : '✔' }),
-                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: langLabel(a.lang) })),
+                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: (a.langs || [a.lang]).map(langLabel).join(' · ') })),
                 el('small', { class: 'wikt-chipmeta' }, meta),
                 acts.length ? el('div', { class: 'wikt-chipacts' }, acts) : null);
             return chip;

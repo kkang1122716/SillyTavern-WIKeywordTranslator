@@ -1,5 +1,5 @@
 // Translate tab, steps 1–4: which entries, which languages, how, check and run.
-import { AI_CONTEXTS, AI_CONTEXT_SHORT, AI_SYSTEM, LANGS, PROVIDER_CARDS } from '../constants.js';
+import { AI_CONTEXTS, AI_CONTEXT_SHORT, AI_SYSTEM, LANGS, PROVIDER_CARDS, langLabel } from '../constants.js';
 import { RE_HAN, RE_LETTER, alreadyInLang, chatMessages, clampInt, cleanResult, countHits, detectLang, el, entryTitle, hasKeywords, isRegexKey, keyFields, norm, save, titleKeyword } from '../core.js';
 import { extractAliases } from '../names.js';
 import { writeCache } from '../store.js';
@@ -263,12 +263,24 @@ export function buildTranslateTab(ui) {
 
         // build proposals
         state.rows = [];
+        // translations that came out the same as a keyword the entry already has (陳宮 in Japanese = 陳宮 in Chinese)
+        const sameAsKey = new Map(); // lang → Set(word)
         for (const e of targets) {
             const row = { uid: String(e.uid), title: entryTitle(e), adds: {}, seen: { mode: total && (aiMain || aiCompare) ? s.aiContext : 'none', chars: s.contentChars } };
             for (const f of fields) {
+                const have = new Set(['key', 'keysecondary'].flatMap((x) => e[x] || []).map(norm));
                 const seen = new Set((e[f] || []).map(norm));
                 const adds = [];
-                const push = (t, a) => { if (seen.has(norm(t))) return; seen.add(norm(t)); adds.push({ t, ...a }); };
+                const push = (t, a) => {
+                    if (seen.has(norm(t))) {
+                        // the same word for another language: one chip, labeled with both (중국어 번체 · 일본어)
+                        const prev = a.lang && !a.alias && adds.find((x) => norm(x.t) === norm(t) && !x.alias);
+                        if (prev) { prev.langs ||= [prev.lang]; if (!prev.langs.includes(a.lang)) prev.langs.push(a.lang); }
+                        else if (a.lang && !a.alias && have.has(norm(t))) { if (!sameAsKey.has(a.lang)) sameAsKey.set(a.lang, new Set()); sameAsKey.get(a.lang).add(t); }
+                        return;
+                    }
+                    seen.add(norm(t)); adds.push({ t, ...a });
+                };
                 // keyword-less entry: its title becomes a keyword too, next to the translations
                 if (f === 'key' && !hasKeywords(e)) for (const t of sourcesOf(e, f)) push(t, { src: t, lang: detectLang(t), alt: null });
                 for (const kw of sourcesOf(e, f)) {
@@ -324,8 +336,11 @@ export function buildTranslateTab(ui) {
         const hay = norm(chatMessages().join('\n'));
         for (const a of eachAdd(state.rows)) a.hits = hay ? countHits(hay, a.t) : null;
         const warn = [...eachAdd(state.rows)].filter(isSuspicious).length;
+        // say which languages came out the same as keywords the entries already have, so a language with no chips isn't a mystery
+        const same = [...sameAsKey].map(([l, set]) => `${langLabel(l)} ${[...set].slice(0, 3).join('·')}${set.size > 3 ? ` 외 ${set.size - 3}개` : ''}`);
         const summary = `${job.cancel ? '중지됨 — 지금까지 된 것: ' : '완료 — '}새 키워드가 생긴 엔트리 ${state.rows.length}개` +
-            `${warn ? `, 확인이 필요한 키워드 ⚠️ ${warn}개` : ''}.${state.rows.length ? " 확인 후 '적용'을 눌러주세요." : ''}`;
+            `${warn ? `, 확인이 필요한 키워드 ⚠️ ${warn}개` : ''}.${state.rows.length ? " 확인 후 '적용'을 눌러주세요." : ''}` +
+            (same.length ? ` 이미 있는 키워드와 똑같이 번역된 건 뺐어요: ${same.join(', ')}.` : '');
         // save first, so a re-opened window (or another device) can load it as soon as the job is done
         if (state.rows.length) cache.translate = { time: Date.now(), rows: ui.plainRows(), status: summary };
         else delete cache.translate;
