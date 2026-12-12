@@ -37,8 +37,11 @@ export function getSettings() {
         if (!Object.hasOwn(s, k)) s[k] = structuredClone(defaultSettings[k]);
     }
     if (!Object.hasOwn(PROVIDER_CARDS, s.provider)) s.provider = defaultSettings.provider;
-    if (!Array.isArray(s.undoLog)) s.undoLog = [];
-    if (!s.addedReg || typeof s.addedReg !== 'object') s.addedReg = {};
+    if (s.historyVersion !== 2) {
+        s.originals ??= {};
+        s.undoLog ??= [];
+        s.addedReg ??= {};
+    }
     return s;
 }
 export const save = () => ctx().saveSettingsDebounced();

@@ -236,7 +236,8 @@ export async function openTranslator(presetBook) {
             if (generation !== state.generation) return;
             if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
             state.data = data;
-            rememberOriginals(book, data);
+            await rememberOriginals(book, data);
+            if (generation !== state.generation) return;
             state.missing = [];
             state.picked.clear();
             state.rows = [];

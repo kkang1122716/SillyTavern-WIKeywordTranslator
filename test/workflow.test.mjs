@@ -16,7 +16,17 @@ globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.toastr = { success() {}, error() {}, warning() {} };
 const s = getSettings();
 const op = (op, k) => applyOps('demo', [{ uid: 1, f: 'key', op, k, lang: 'ja' }]);
-rememberOriginals('demo', book);
+const files = new Map();
+globalThis.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+        const { name, data } = JSON.parse(options.body);
+        files.set(name, Buffer.from(data, 'base64').toString());
+        return new Response('{}');
+    }
+    const name = url.split('/').pop();
+    return files.has(name) ? new Response(files.get(name)) : new Response('', { status: 404 });
+};
+await rememberOriginals('demo', book);
 book.entries[1].key.pop();
 await op('add', 'B');
 await undoLast();
@@ -40,7 +50,7 @@ await op('add', 'D');
 const previous = book;
 book = null;
 await undoLast();
-assert.ok(s.undoLog.length);
+assert.ok(JSON.parse(files.get('wikt-undo-v2.json')).log.length);
 book = previous;
 await undoLast();
 assert.deepEqual(book.entries[1].key, []);

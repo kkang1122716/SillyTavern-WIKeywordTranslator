@@ -3,7 +3,7 @@ import { DEFAULT_RULES, MAX_UNDO, SPEED_DEFAULTS, SPEED_LIMITS } from '../consta
 import { el, save } from '../core.js';
 import { getProfiles } from '../translate.js';
 import { checkSetting, numField } from './controls.js';
-import { clearAllResults, flushCache } from '../store.js';
+import { clearRegistry, clearUndo, clearAllResults, flushCache } from '../store.js';
 import { syncWIButton } from './wi-button.js';
 
 export function buildSettingsTab(ui) {
@@ -101,16 +101,15 @@ export function buildSettingsTab(ui) {
                 if (failed) toastr.warning('확인 또는 삭제 실패 ' + failed + '건');
                 else toastr.success('확인한 결과 파일을 정리했어요.');
             }),
-            clearButton('되돌리기 기록 초기화', '앞으로 이전 작업을 되돌릴 수 없어요.', () => { s.undoLog = []; toastr.success('되돌리기 기록 삭제'); }),
-            clearButton('추가 기록 초기화', '이전 키워드의 출처와 언어를 잊어요. 기존 삭제 추천도 다시 검토해 주세요.', () => {
-                s.addedReg = {};
-                for (const rec of s.undoLog) delete rec.ownership;
+            clearButton('되돌리기 기록 초기화', '앞으로 이전 작업을 되돌릴 수 없어요.', async () => { await clearUndo(); toastr.success('되돌리기 기록 삭제'); }),
+            clearButton('추가 기록 초기화', '이전 키워드의 출처와 언어를 잊어요. 기존 삭제 추천도 다시 검토해 주세요.', async () => {
+                await clearRegistry();
                 ui.clearDiag(); ui.refreshDiagBadge();
                 toastr.success('추가 기록 삭제');
             })),
         el('h4', { text: '기타' }),
         el('label', { class: 'checkbox_label' }, checkSetting('wiButton', syncWIButton), el('span', { text: '월드인포 편집창에 번역 버튼 표시' })),
-        el('small', { class: 'wikt-note', text: `되돌리기 기록(최근 ${MAX_UNDO}개)과 "확장이 추가한 키워드" 기록은 실리태번 설정에 저장돼서, 새로고침·다른 기기에서도 유지돼요.` }),
+        el('small', { class: 'wikt-note', text: `되돌리기 기록(최근 ${MAX_UNDO}개)과 "확장이 추가한 키워드" 기록은 실리태번 사용자 파일에 저장돼서, 새로고침·다른 기기에서도 유지돼요.` }),
     );
     ui.fillProfiles();
     return tab;

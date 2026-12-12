@@ -104,8 +104,6 @@ export const defaultSettings = Object.freeze({
     uiTheme: 'auto',    // 'auto' (follow SillyTavern theme) | 'light' | 'dark'
     // server-side data
     autoCache: true, cacheBooks: [], includeConstant: false, perEntry: false,
-    originals: {}, allowOriginalUndo: false, splitFull: false,
-    undoLog: [],        // [{time, book, added:{uid:{f:[w]}}, removed:{uid:{f:[w]}}}]
-    addedReg: {},       // {book: {"uid:f": {word: lang}}}
+    historyBooks: [], allowOriginalUndo: false, splitFull: false,
     migratedLF: false,
 });

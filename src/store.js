@@ -1,49 +1,155 @@
-// What is kept on the server: undo log and "added by this extension" registry (extension settings),
-// last results (one small JSON file per book), and saving keyword changes to a book.
 import { MAX_UNDO } from './constants.js';
 import { ctx, detectLang, getSettings, norm, save } from './core.js';
 
-// Preserve the first observed spelling set even after manual deletion and re-addition.
-export function rememberOriginals(book, data) {
-    const all = getSettings().originals;
-    const b = all['book:' + book] ??= {};
-    let changed = false;
+// Only the active book stays in memory. Undo is global across books, read on demand.
+let active;
+let queue = Promise.resolve();
+function serialize(action) {
+    const task = queue.then(action);
+    queue = task.catch(() => {});
+    return task;
+}
+
+const undoFile = 'wikt-undo-v2.json';
+const historyFile = book => 'wikt-history-' + hashName(book) + '.json';
+async function readFile(name) {
+    const res = await fetch('/user/files/' + name, { cache: 'no-store' });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error('기록 읽기 실패 HTTP ' + res.status);
+    const data = await res.json();
+    if (data?.version !== 2) throw new Error('기록 형식을 확인할 수 없어요.');
+    return data;
+}
+
+async function writeFile(name, value) {
+    const json = JSON.stringify(value);
+    const res = await fetch('/api/files/upload', {
+        method: 'POST', headers: ctx().getRequestHeaders(),
+        body: JSON.stringify({ name, data: toBase64Utf8(json) }),
+    });
+    if (!res.ok) throw new Error('기록 저장 실패 HTTP ' + res.status);
+    if (JSON.stringify(await readFile(name)) !== json) throw new Error('기록 저장 검증 실패');
+}
+
+const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
+async function readHistory(book) {
+    const file = await readFile(historyFile(book));
+    if (!file) {
+        if (getSettings().historyBooks.includes(book)) throw new Error('보호 기록 파일을 찾지 못했어요. 백업을 확인해 주세요.');
+        return null;
+    }
+    if (file.book !== book || !isMap(file.originals) || !isMap(file.registry) ||
+        !Object.values(file.originals).every(Array.isArray) || !Object.values(file.registry).every(isMap)) {
+        throw new Error('로어북 보호 기록이 일치하지 않아요.');
+    }
+    return file;
+}
+async function readUndo() {
+    const file = await readFile(undoFile);
+    if (!file) return [];
+    if (!Array.isArray(file.log)) throw new Error('되돌리기 기록 형식 오류');
+    return file.log;
+}
+const writeUndo = log => writeFile(undoFile, { version: 2, log });
+const writeHistory = file => writeFile(historyFile(file.book), file);
+function register(book) {
+    const books = getSettings().historyBooks;
+    if (!books.includes(book)) { books.push(book); save(); }
+}
+
+// Read back every migrated file before retiring its old settings. Safe to retry after partial failure.
+async function migrateHistory() {
+    const s = getSettings();
+    if (s.historyVersion === 2) return;
+    await migrateFromBrowser();
+    const books = new Set([...Object.keys(s.originals).map(k => k.slice(5)), ...Object.keys(s.addedReg)]);
+    for (const book of books) {
+        const file = await readHistory(book);
+        const originals = s.originals['book:' + book] || {};
+        const registry = Object.hasOwn(s.addedReg, book) ? s.addedReg[book] : {};
+        if (!file) await writeHistory({ version: 2, book, originals, registry });
+        else if (JSON.stringify(file.originals) !== JSON.stringify(originals) ||
+            JSON.stringify(file.registry) !== JSON.stringify(registry)) {
+            throw new Error('기존 보호 기록과 이전할 기록이 달라요. 양쪽을 유지했어요.');
+        }
+        register(book);
+    }
+    if (s.undoLog.length) {
+        const existing = await readUndo();
+        if (!existing.length) await writeUndo(s.undoLog.slice(0, MAX_UNDO));
+        else if (JSON.stringify(existing) !== JSON.stringify(s.undoLog)) throw new Error('되돌리기 기록 충돌');
+    }
+    delete s.originals;
+    delete s.addedReg;
+    delete s.undoLog;
+    s.historyVersion = 2;
+    save();
+}
+
+async function prepare(book, data) {
+    await migrateHistory();
+    const file = await readHistory(book);
+    const record = file || { version: 2, book, originals: {}, registry: {} };
+    let changed = !file;
     for (const e of Object.values(data.entries)) {
         for (const f of ['key', 'keysecondary']) {
             const id = e.uid + ':' + f;
-            if (Object.hasOwn(b, id)) continue;
-            b[id] = (e[f] || []).map(norm);
+            if (Object.hasOwn(record.originals, id)) continue;
+            record.originals[id] = (e[f] || []).map(norm);
             changed = true;
         }
     }
-    if (changed) save();
-    return b;
+    if (changed) await writeHistory(record);
+    register(book);
+    return record;
 }
 
-// ---------- undo log + registry ----------
-function pushUndo(rec) {
-    const s = getSettings();
-    s.undoLog.unshift(rec);
-    s.undoLog.splice(MAX_UNDO);
-    save();
+export function rememberOriginals(book, data) {
+    return serialize(async () => { active = await prepare(book, data); });
 }
-const peekUndo = () => getSettings().undoLog[0] ?? null;
-function popUndo() { getSettings().undoLog.shift(); save(); }
+export const regGet = (book, uid, f) => active?.book === book ? active.registry[uid + ':' + f] ?? {} : {};
+
+export const clearUndo = () => serialize(() => writeUndo([]));
+export const clearRegistry = () => serialize(async () => {
+    const log = await readUndo();
+    for (const rec of log) delete rec.ownership;
+    await writeUndo(log);
+    for (const book of getSettings().historyBooks) {
+        const record = await readHistory(book);
+        if (!Object.keys(record.registry).length) continue;
+        record.registry = {};
+        await writeHistory(record);
+        if (active?.book === book) active = record;
+    }
+});
+
+// Stage verified history first. A rejected book save restores both previous records.
+async function commitChanges(record, log, nextLog, data, update) {
+    const next = { ...record, registry: structuredClone(record.registry) };
+    update(next.registry);
+    try {
+        const writes = await Promise.allSettled([writeHistory(next), writeUndo(nextLog)]);
+        const failure = writes.find(r => r.status === 'rejected');
+        if (failure) throw failure.reason;
+        if (data) await saveBook(record.book, data);
+    } catch (error) {
+        const rollback = await Promise.allSettled([writeHistory(record), writeUndo(log)]);
+        if (rollback.some(r => r.status === 'rejected')) throw new Error('기록 저장과 복구 확인에 실패했어요. 다시 열어 확인해 주세요.');
+        throw error;
+    }
+    if (active?.book === record.book) active = next;
+}
 
 /** words: {uid: {field: [w]}}; langOf(uid, field, word) → lang code when adding */
-function regAdd(book, words, langOf) {
-    const s = getSettings();
-    const b = (s.addedReg[book] ??= {});
+function regAdd(b, words, langOf) {
     for (const [uid, fields] of Object.entries(words || {})) {
         for (const [f, list] of Object.entries(fields)) {
             const m = (b[`${uid}:${f}`] ??= {});
             for (const w of list) m[w] = langOf(uid, f, w);
         }
     }
-    save();
 }
-function regRemove(book, words) {
-    const b = getSettings().addedReg[book];
+function regRemove(b, words) {
     if (!b) return;
     for (const [uid, fields] of Object.entries(words || {})) {
         for (const [f, list] of Object.entries(fields)) {
@@ -53,24 +159,20 @@ function regRemove(book, words) {
             if (!Object.keys(m).length) delete b[`${uid}:${f}`];
         }
     }
-    save();
 }
-/** {word: lang} of keywords this extension added to one entry field */
-export const regGet = (book, uid, f) => getSettings().addedReg[book]?.[`${uid}:${f}`] ?? {};
-
 /** One-time import of the old browser-only storage (1.0.0–1.0.4). */
 export async function migrateFromBrowser() {
     const s = getSettings();
     if (s.migratedLF) return;
     try {
-        const lf = SillyTavern.libs?.localforage ?? window.localforage;
+        const lf = SillyTavern.libs?.localforage ?? globalThis.localforage;
         if (lf) {
             const oldUndo = (await lf.getItem('wikt_undo_v1')) || [];
+            const oldReg = (await lf.getItem('wikt_added_v1')) || {};
             for (const r of oldUndo.reverse()) {
                 s.undoLog.unshift(r.kind === 'remove' ? { time: r.time, book: r.book, removed: r.removed } : { time: r.time, book: r.book, added: r.added });
             }
             s.undoLog.sort((a, b) => b.time - a.time).splice(MAX_UNDO);
-            const oldReg = (await lf.getItem('wikt_added_v1')) || {};
             for (const [book, fields] of Object.entries(oldReg)) {
                 const b = (s.addedReg[book] ??= {});
                 for (const [k, list] of Object.entries(fields)) {
@@ -79,7 +181,7 @@ export async function migrateFromBrowser() {
                 }
             }
         }
-    } catch (e) { console.warn('[WIKT] migration skipped', e); }
+    } catch { throw new Error('브라우저 기록 이전 실패. 다시 열어 주세요.'); }
     s.migratedLF = true;
     save();
 }
@@ -193,18 +295,20 @@ async function saveBook(book, data) {
     const c = ctx();
     const result = await c.saveWorldInfo(book, data, true);
     if (result === false || result?.ok === false) throw new Error('로어북 저장 실패');
-    c.reloadWorldInfoEditor?.(book);
+    try { await c.reloadWorldInfoEditor?.(book); }
+    catch { toastr.warning('로어북은 저장했지만 편집창을 새로 열어야 해요.'); }
 }
 
 /**
  * Applies keyword additions/removals to a book in one go and records one undo step.
  * ops: [{uid, f, op:'add'|'remove', k, lang?}]. Never leaves an entry without primary keywords.
  */
-export async function applyOps(book, ops) {
+export const applyOps = (book, ops) => serialize(() => apply(book, ops));
+async function apply(book, ops) {
     const c = ctx();
     const data = structuredClone(await c.loadWorldInfo(book)); // fresh copy in case the editor changed it
     if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
-    rememberOriginals(book, data);
+    const record = await prepare(book, data);
     const rec = { time: Date.now(), book, added: {}, removed: {}, ownership: {}, empty: [] };
     const langs = new Map();
     let added = 0, removed = 0, kept = 0;
@@ -228,7 +332,7 @@ export async function applyOps(book, ops) {
         const gone = e[f].filter((k) => del.has(k));
         if (!gone.length && !addNow.length) continue;
         if (f === 'key' && !e[f].length) rec.empty.push(String(uid));
-        const mine = regGet(book, uid, f);
+        const mine = record.registry[uid + ':' + f] ?? {};
         for (const k of gone) if (Object.hasOwn(mine, k)) {
             (rec.ownership[uid] ??= []).push([f, k, mine[k]]);
         }
@@ -238,18 +342,22 @@ export async function applyOps(book, ops) {
         if (addNow.length) { (rec.added[uid] ??= {})[f] = addNow; added += addNow.length; }
     }
     if (added || removed) {
-        await saveBook(book, data);
-        pushUndo(rec);
-        regRemove(book, rec.removed);
-        regAdd(book, rec.added, (uid, f, w) => langs.get(`${uid}\0${f}\0${w}`) || detectLang(w));
+        const log = await readUndo();
+        await commitChanges(record, log, [rec, ...log].slice(0, MAX_UNDO), data, registry => {
+            regRemove(registry, rec.removed);
+            regAdd(registry, rec.added, (uid, f, w) => langs.get(uid + '\0' + f + '\0' + w) || detectLang(w));
+        });
     }
     return { data, added, removed, kept, entries: new Set([...Object.keys(rec.added), ...Object.keys(rec.removed)]).size };
 }
 
 /** Reverts the latest undo step (removes what it added, puts back what it removed). */
-export async function undoLast() {
+export const undoLast = () => serialize(undo);
+async function undo() {
     const c = ctx();
-    const rec = peekUndo();
+    await migrateHistory();
+    const log = await readUndo();
+    const rec = log[0];
     if (!rec) { toastr.info('되돌릴 기록이 없어요.'); return null; }
     const count = (w) => Object.values(w || {}).reduce((a, x) => a + Object.values(x).reduce((b, y) => b + y.length, 0), 0);
     const nAdd = count(rec.added), nDel = count(rec.removed);
@@ -258,9 +366,11 @@ export async function undoLast() {
     if (!ok) return null;
     const data = structuredClone(await c.loadWorldInfo(rec.book));
     if (!data?.entries) { toastr.error(`로어북 "${rec.book}"을 찾지 못했어요. 기록을 유지했어요.`); return null; }
-    const originals = rememberOriginals(rec.book, data);
+    const record = await prepare(rec.book, data);
+    const originals = record.originals;
     const restore = {}, langs = new Map();
     let skipped = 0, changed = 0;
+    const allowOriginalUndo = getSettings().allowOriginalUndo;
     const uids = new Set([...Object.keys(rec.added || {}), ...Object.keys(rec.removed || {})]);
     for (const uid of uids) {
         const e = data.entries[uid];
@@ -272,7 +382,7 @@ export async function undoLast() {
             const locked = new Set(originals[uid + ':' + f]);
             const next = e[f].filter(k => {
                 if (!del.has(k)) return true;
-                if (!getSettings().allowOriginalUndo && locked.has(norm(k))) { skipped++; return true; }
+                if (!allowOriginalUndo && locked.has(norm(k))) { skipped++; return true; }
                 return false;
             });
             const seen = new Set(next.map(norm));
@@ -297,10 +407,10 @@ export async function undoLast() {
         }
     }
     if (skipped && !await c.Popup.show.confirm('보호 또는 변경된 항목', '원본·마지막 키워드 또는 사라진 엔트리 ' + skipped + '건은 건너뛰고 이 기록을 처리할까요? 취소하면 기록이 유지돼요.')) return null;
-    if (changed) await saveBook(rec.book, data);
-    popUndo();
-    regRemove(rec.book, rec.added);
-    regAdd(rec.book, restore, (id, field, k) => langs.get(JSON.stringify([id, field, k])));
+    await commitChanges(record, log, log.slice(1), changed ? data : null, registry => {
+        regRemove(registry, rec.added);
+        regAdd(registry, restore, (id, field, k) => langs.get(JSON.stringify([id, field, k])));
+    });
     toastr.success('되돌리기 처리 · 변경 ' + changed + '개 칸 · 보호/건너뜀 ' + skipped + '건', rec.book);
     return { book: rec.book, data };
 }

@@ -2,7 +2,7 @@
 // Free mode uses SillyTavern's built-in translate endpoints (Google/Bing, 0 LLM tokens).
 // AI mode sends keywords + entry titles (+ optional content snippet, off by default) to the chosen connection.
 // Diagnose tab: free hit-count check, and an AI check (button only) that reads a chosen chat range.
-// Undo history and the "added by this extension" registry live in extension settings (server-side),
+// Undo history and the "added by this extension" registry live in separate user files (server-side),
 // so they survive reloads, other browsers and other devices.
 //
 // Code layout (SillyTavern loads this file as an ES module):
@@ -15,7 +15,6 @@
 //   src/ui/*          the translator window and its tabs
 
 import { ctx, el, getSettings } from './src/core.js';
-import { migrateFromBrowser } from './src/store.js';
 import { currentEditorBook, syncWIButton } from './src/ui/wi-button.js';
 import { openTranslator } from './src/ui/window.js';
 
@@ -59,7 +58,6 @@ function registerSlash() {
         if (started) return;
         started = true;
         getSettings(); addSettingsPanel(); syncWIButton(); registerSlash();
-        migrateFromBrowser();
     };
     if (document.getElementById('extensions_settings')) start();
     else eventSource.once(event_types.APP_READY, start);
