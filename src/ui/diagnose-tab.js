@@ -1,6 +1,6 @@
 // Diagnose tab: keywords that never match in chat (free and AI), forms learned from chat, cleanup by language.
 import { AI_SYSTEM_DIAG, LANGS, langLabel } from '../constants.js';
-import { cleanResult, countHits, el, entryTitle, isRegexKey, keyFields, looksLike, norm, rangeMessages, regexHit, save, scriptOf, sleep, speed } from '../core.js';
+import { cleanResult, countHits, el, entryTitle, isRegexKey, keyFields, looksLike, norm, rangeMessages, regexHit, save, scriptOf, waitForRequest, speed } from '../core.js';
 import { buildDiagPrompt, chunkMessages } from '../diagnose.js';
 import { regGet, writeCache } from '../store.js';
 import { callAIJson } from '../translate.js';
@@ -84,11 +84,11 @@ export function buildDiagTab(ui) {
     async function saveDiagResult(book, cache, d, summary) {
         if (d?.rows?.length) cache.diag = { time: Date.now(), rows: ui.plainDiag(d).rows, summary };
         else delete cache.diag;
-        await writeCache(book, cache);
+        return writeCache(book, cache);
     }
-    clearDiagBtn.addEventListener('click', () => {
+    clearDiagBtn.addEventListener('click', async () => {
         if (ui.blocked()) return;
-        ui.dropCache('diag');
+        if (!await ui.dropCache('diag')) return;
         clearDiag();
         diagStatus.textContent = '저장된 진단 결과를 지웠어요.';
     });
@@ -213,8 +213,9 @@ export function buildDiagTab(ui) {
         const nReq = textChunks.length * entryChunks.length;
         let chars = 0;
         for (const t of textChunks) for (const ec of entryChunks) chars += AI_SYSTEM_DIAG.length + buildDiagPrompt(ec, t).length;
-        const ok = await c.Popup.show.confirm('AI 정밀 진단',
-            `${ui.profileName()}로 채팅 ${rangeLabel(msgs)} + 엔트리 ${targets.length}개의 제목·키워드를 보내요.\n요청 ${nReq}번 · 약 ${chars.toLocaleString()}자 (대략 그만큼의 입력 토큰). 진행할까요?`);
+        const ok = await ui.confirmSend(
+            `${ui.profileName()}로 채팅 ${rangeLabel(msgs)} + 엔트리 ${targets.length}개의 제목·키워드를 보내요.\n요청 ${nReq}번 · 약 ${chars.toLocaleString()}자 · 발화자 이름과 입력한 세계관 메모도 포함됩니다. 진행할까요?`, nReq,
+            i => AI_SYSTEM_DIAG + '\n\n' + buildDiagPrompt(entryChunks[i % entryChunks.length], textChunks[Math.floor(i / entryChunks.length)]));
         if (!ok) return;
 
         const job = ui.beginJob('diag');
@@ -230,7 +231,8 @@ export function buildDiagTab(ui) {
                 const chunkHay = norm(t);
                 for (const ec of entryChunks) {
                     if (ui.isCancelled()) break outer;
-                    if (done++ > 0) await sleep(delay);
+                    if (done > 0) await waitForRequest(delay, ui.isCancelled);
+                    if (ui.isCancelled()) break outer;
                     const json = await callAIJson(buildDiagPrompt(ec, t), Math.min(8000, 300 + ec.length * 60), AI_SYSTEM_DIAG);
                     ec.forEach((e, j) => {
                         const v = json[`E${j + 1}`];
@@ -244,13 +246,20 @@ export function buildDiagTab(ui) {
                             forms.set(String(e.uid), m);
                         }
                     });
+                    done++;
                     prog(1);
                 }
             }
         } catch (e) {
-            ui.reportError(e, 'AI 진단 중단');
+            if (!job.cancel) { job.failed = true; ui.reportError(e, 'AI 진단 중단'); }
         }
 
+        const result = 'AI 정밀 진단 ' + (job.cancel ? '사용자 중지' : job.failed ? (done ? '일부 완료 · 요청 오류' : '실패') : '완료') + ' ' + done + '/' + nReq;
+        if (!done && (job.failed || job.cancel)) {
+            diagStatus.textContent = result + ' · 기존 결과 유지';
+            ui.endJob(job, diagStatus.textContent);
+            return;
+        }
         const rows = [];
         let nAdd = 0, nDel = 0;
         for (const e of targets) {
@@ -275,11 +284,12 @@ export function buildDiagTab(ui) {
             }
             if (items.length) rows.push({ uid: String(e.uid), title: entryTitle(e), info: `채팅 속 표기: ${formList.map(([x, h]) => `${x}(${h})`).join(', ')}`, items });
         }
-        const summary = `AI 정밀 진단 ${job.cancel ? '중지됨 — 지금까지: ' : '완료 — '}언급된 엔트리 ${forms.size}개, 추가 후보 ${nAdd}개, 삭제 후보 ${nDel}개` +
+        const summary = `${result} · 언급된 엔트리 ${forms.size}개, 추가 후보 ${nAdd}개, 삭제 후보 ${nDel}개` +
             (dropped ? ` (채팅에 실제로 없는 AI 답변 ${dropped}개는 버렸어요)` : '') + (rows.length ? ". 확인 후 '적용'을 눌러주세요." : '.');
-        await saveDiagResult(book, cache, { rows }, summary);
+        if (rows.length || !(job.failed || job.cancel)) job.saveFailed = !await saveDiagResult(book, cache, { rows }, summary);
         ui.renderDiag({ rows }, summary);
-        ui.endJob(job, `AI 정밀 진단 ${job.cancel ? '중지됨' : '완료'} — 추가 후보 ${nAdd}개, 삭제 후보 ${nDel}개`);
+        if (job.saveFailed) diagStatus.textContent += ' · 결과 저장 실패';
+        ui.endJob(job, diagStatus.textContent);
     });
 
     cleanBtn.addEventListener('click', async () => {

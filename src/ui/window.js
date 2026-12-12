@@ -1,8 +1,8 @@
 // The translator window: shared state and helpers, tabs, theme, background jobs, closing.
 // Each tab is built in its own file and talks to the others through the `ui` object.
 import { UI_THEMES } from '../constants.js';
-import { ctx, el, getSettings, norm, save, sleep, speed, splitInput } from '../core.js';
-import { applyOps, currentJob, jobRunning, loadCache, startJob, undoLast, writeCache, writeCacheSoon } from '../store.js';
+import { ctx, el, getSettings, norm, save, waitForRequest, speed, splitInput } from '../core.js';
+import { applyOps, flushCache, rememberOriginals, currentJob, jobRunning, loadCache, startJob, undoLast, writeCache, writeCacheSoon } from '../store.js';
 import { getProfiles } from '../translate.js';
 import { radios } from './controls.js';
 import { buildDiagTab } from './diagnose-tab.js';
@@ -14,13 +14,25 @@ import { buildWikidata } from './wikidata.js';
 export async function openTranslator(presetBook) {
     const c = ctx();
     const s = getSettings();
-    const books = c.getWorldInfoNames();
+    const books = c.getWorldInfoNames?.() ?? (await import('/scripts/world-info.js')).world_names ?? [];
     if (!books.length) { toastr.info('월드인포(로어북)가 하나도 없어요.'); return; }
 
     const state = { book: books.includes(presetBook) ? presetBook : books[0], data: null, scope: 'all', picked: new Set(), rows: [], busy: false, job: null, cache: {} };
     /** Shared by all tabs. Each build* call below adds its elements and functions to it. */
     const ui = { c, s, state, books, busyButtons: [], stopButtons: [] };
     ui.isCancelled = () => !!state.job?.cancel;
+
+    ui.confirmSend = async (message, count, preview) => {
+        const page = el('input', { type: 'number', min: 1, max: count, value: 1, style: 'width:6em' });
+        const body = el('pre', { style: 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto' });
+        const show = () => { body.textContent = preview(Math.max(0, Math.min(count - 1, Math.floor(Number(page.value) || 1) - 1))); };
+        page.addEventListener('input', show);
+        const details = el('details', {}, el('summary', { text: '전송 예정 내용 보기' }), '요청 ', page, ' / ' + count, body);
+        details.addEventListener('toggle', () => { if (details.open) show(); });
+        const box = el('div', {}, el('p', { style: 'white-space:pre-wrap', text: message }),
+            el('small', { text: '확장이 만드는 요청 기준입니다. 연결 프리셋과 이전 응답에 따른 참고 번역, 재시도·역번역 내용은 달라질 수 있어요.' }), count ? details : null);
+        return (await c.callGenericPopup(box, c.POPUP_TYPE.CONFIRM, '', { wide: true, leftAlign: true, okButton: '전송', cancelButton: '취소' })) === c.POPUP_RESULT.AFFIRMATIVE;
+    };
 
     // --- entries ---
     ui.entriesOf = (data) => Object.values(data?.entries || {}).sort((a, b) => (a.displayIndex ?? a.uid) - (b.displayIndex ?? b.uid));
@@ -31,7 +43,7 @@ export async function openTranslator(presetBook) {
     ui.translateTargets = () => ui.entriesOf(state.data).filter(inScope);
     ui.profileName = () => {
         const p = getProfiles().find((x) => x.id === s.aiProfile);
-        return p ? `프로필 "${p.name}"` : '현재 연결';
+        return p ? `프로필 "${p.name}"` : s.aiProfile ? '선택한 프로필 없음 (다시 선택 필요)' : '현재 연결';
     };
 
     // --- busy state, progress, errors ---
@@ -48,10 +60,10 @@ export async function openTranslator(presetBook) {
             toastr.warning(`다른 로어북("${currentJob.book}")에서 작업이 진행 중이에요. 끝난 뒤에 해 주세요.`);
             return true;
         }
-        return state.busy || jobRunning();
+        return state.loading || !state.data || state.busy || jobRunning();
     };
     ui.onStop = () => {
-        if (state.job) state.job.cancel = true;
+        if (state.job) { state.job.cancel = true; state.job.controller.abort(); }
         ui.status.textContent = ui.diagStatus.textContent = '중지하는 중… (지금 보내는 요청이 끝나면 멈춰요)';
     };
     ui.phase = (label, total, target = ui.status) => {
@@ -65,7 +77,7 @@ export async function openTranslator(presetBook) {
         toastr.error(String(e?.message || e) + (e?.cause ? ` (${e.cause.message || e.cause})` : ''), title);
     };
     /** Pause between phases too, so a new phase's first request doesn't follow the last one instantly. */
-    ui.gap = (kind) => sleep(speed(kind === 'ai' ? 'aiDelay' : 'freeDelay'));
+    ui.gap = (kind) => waitForRequest(speed(kind === 'ai' ? 'aiDelay' : 'freeDelay'), ui.isCancelled);
 
     // --- saving keyword changes ---
     /** Applies ops to the book with the buttons disabled; done(res) updates the window afterwards. */
@@ -90,7 +102,11 @@ export async function openTranslator(presetBook) {
     };
     ui.onUndo = async () => {
         if (ui.blocked()) return;
-        const r = await undoLast();
+        ui.setBusy(true);
+        let r;
+        try { r = await undoLast(); }
+        catch (e) { ui.reportError(e, '되돌리기 실패'); }
+        finally { ui.setBusy(false); }
         if (r && r.book === state.book) { state.data = r.data; ui.renderPickList(); ui.clearDiag(); ui.refreshDiagBadge(); }
     };
 
@@ -106,8 +122,9 @@ export async function openTranslator(presetBook) {
     };
     /** Removes the saved result of one kind ('translate' or 'diag'). */
     ui.dropCache = (kind) => {
-        delete state.cache[kind];
-        writeCache(state.book, state.cache);
+        const cache = state.cache, copy = { ...cache };
+        delete copy[kind];
+        return writeCache(state.book, copy).then(ok => { if (ok) delete cache[kind]; return ok; });
     };
 
     /** Drops cached suggestions the book no longer needs (already added, removed, entry gone). */
@@ -144,8 +161,9 @@ export async function openTranslator(presetBook) {
 
     ui.restoreFromCache = async () => {
         const book = state.book;
+        const generation = state.generation;
         const cache = await loadCache(book);
-        if (state.book !== book) return; // book switched meanwhile
+        if (state.book !== book || generation !== state.generation) return; // book switched meanwhile
         state.cache = cache;
         if (cache.translate) {
             state.rows = reconcileTranslate(cache.translate.rows);
@@ -165,13 +183,14 @@ export async function openTranslator(presetBook) {
     // --- background jobs ---
     ui.beginJob = (kind) => {
         state.job = startJob(state.book, kind);
+        ui.isCancelled.signal = state.job.controller.signal;
         ui.setBusy(true);
         return state.job;
     };
     ui.endJob = (job, doneText) => {
         job.done = true;
         job.text = doneText;
-        if (!job.popupOpen) toastr.success(`${doneText} — 번역기를 다시 열면 결과가 있어요.`, `${job.book} · 백그라운드 작업 완료`, { timeOut: 10000 });
+        if (!job.popupOpen) (job.failed || job.cancel || job.saveFailed ? toastr.warning : toastr.success)(doneText, `${job.book} · 백그라운드 작업 종료`, { timeOut: 10000 });
         if (state.job === job) ui.setBusy(false);
     };
     /** Re-opened while a job is running: show its progress and load the results once it finishes. */
@@ -187,24 +206,45 @@ export async function openTranslator(presetBook) {
             clearInterval(timer);
             ui.setBusy(false);
             await ui.restoreFromCache();
+            target.textContent = job.text;
         };
         const timer = setInterval(tick, 500);
         tick();
     }
 
     ui.loadBook = async () => {
-        state.data = await c.loadWorldInfo(state.book);
-        state.picked.clear();
-        state.rows = [];
-        ui.renderPreview();
-        ui.status.textContent = '';
-        ui.renderPickList();
-        ui.clearDiag();
-        ui.clearWD();
-        ui.refreshDiagBadge();
-        await ui.restoreFromCache();
-        ui.refreshSnippet?.();
-        if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
+        const book = state.book, generation = state.generation = Symbol();
+        state.loading = true;
+        state.data = null;
+        state.cache = {};
+        try {
+            const data = await c.loadWorldInfo(book);
+            if (generation !== state.generation) return;
+            if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
+            state.data = data;
+            rememberOriginals(book, data);
+            state.picked.clear();
+            state.rows = [];
+            ui.renderPreview();
+            ui.status.textContent = '';
+            ui.renderPickList();
+            ui.clearDiag();
+            ui.clearWD();
+            ui.refreshDiagBadge();
+            await ui.restoreFromCache();
+            if (generation !== state.generation) return;
+            ui.refreshSnippet?.();
+            if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
+        } catch (e) {
+            if (generation === state.generation) {
+                state.data = null;
+                state.rows = [];
+                ui.renderPreview(); ui.clearDiag(); ui.clearWD();
+                ui.reportError(e, '로딩 실패');
+            }
+        } finally {
+            if (generation === state.generation) state.loading = false;
+        }
     };
 
     // --- tabs ---
@@ -255,6 +295,7 @@ export async function openTranslator(presetBook) {
         wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, okButton: '닫기',
         // Closing while a job runs: ask whether to keep it going in the background or stop it.
         onClosing: async () => {
+            if (!await flushCache(state.book) && !await c.Popup.show.confirm('저장 실패', '저장되지 않은 결과가 있어요. 그래도 닫을까요?')) return false;
             const job = state.job;
             if (!job || job.done) return true;
             const what = job.kind === 'translate' ? '번역' : 'AI 진단';
@@ -262,7 +303,7 @@ export async function openTranslator(presetBook) {
                 `${what}이 아직 진행 중이에요. (${job.text || '준비 중'})<br><br>백그라운드에서 계속하면 창을 닫아도 진행되고, 끝나면 알림이 떠요. 다시 열면 결과가 그대로 있어요.`,
                 c.POPUP_TYPE.TEXT, '', { okButton: '백그라운드에서 계속', cancelButton: '취소', customButtons: ['중지하고 닫기'] });
             if (answer === c.POPUP_RESULT.AFFIRMATIVE) { job.popupOpen = false; return true; }
-            if (answer === 2) { job.cancel = true; job.popupOpen = false; return true; }
+            if (answer === 2) { job.cancel = true; job.controller.abort(); job.popupOpen = false; return true; }
             return false;
         },
         onClose: () => {

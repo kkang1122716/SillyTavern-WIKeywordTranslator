@@ -103,6 +103,7 @@ export const defaultSettings = Object.freeze({
     wiButton: true,
     uiTheme: 'auto',    // 'auto' (follow SillyTavern theme) | 'light' | 'dark'
     // server-side data
+    originals: {}, allowOriginalUndo: false, splitFull: false,
     undoLog: [],        // [{time, book, added:{uid:{f:[w]}}, removed:{uid:{f:[w]}}}]
     addedReg: {},       // {book: {"uid:f": {word: lang}}}
     migratedLF: false,

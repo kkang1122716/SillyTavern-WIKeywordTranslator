@@ -2,7 +2,7 @@
 // links between entries, and the checks shown on results.
 import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
 import { snippetOf } from './snippet.js';
-import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, sleep, speed } from './core.js';
+import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, waitForRequest, speed } from './core.js';
 
 // ---------- free translation (Google / Bing via ST server) ----------
 async function freeTranslateOne(provider, text, lang) {
@@ -33,13 +33,14 @@ export async function freeTranslate(provider, texts, lang, progress, isCancelled
 
     let first = true;
     const call = async (text) => {
-        if (!first) await sleep(delay);
+        if (!first) await waitForRequest(delay, isCancelled);
+        if (isCancelled()) throw new Error('중지');
         first = false;
         try {
             return await freeTranslateOne(provider, text, lang);
         } catch (e) {
             console.warn('[WIKT] request failed, retrying once', e);
-            await sleep(Math.max(3000, delay * 4));
+            await waitForRequest(Math.max(3000, delay * 4), isCancelled);
             if (isCancelled()) throw e;
             return await freeTranslateOne(provider, text, lang);
         }
@@ -104,6 +105,10 @@ async function callAI(userPrompt, maxTokens, system = AI_SYSTEM) {
         );
         return typeof res === 'string' ? res : String(res?.content ?? '');
     }
+    if (!c.generateRaw) {
+        const { generateRaw } = await import('/script.js');
+        return String(await generateRaw(userPrompt, undefined, false, false, system, maxTokens) ?? '');
+    }
     return String(await c.generateRaw({ prompt: userPrompt, systemPrompt: system, responseLength: maxTokens }) ?? '');
 }
 
@@ -115,17 +120,17 @@ function parseJsonLoose(s) {
 
 export async function callAIJson(prompt, maxTokens, system) {
     const raw = await callAI(prompt, maxTokens, system);
-    try { return parseJsonLoose(raw); } catch (e) {
-        console.warn('[WIKT] AI raw output:', raw);
-        throw e;
-    }
+    try { return parseJsonLoose(raw); }
+    catch { throw new Error('AI 응답 형식을 확인할 수 없어요.'); }
 }
 
 /** Entry content sent with AI translation, per the "보낼 정보" choice ('' for keywords only). `mode` overrides the setting. */
 function entryContext(e, mode = getSettings().aiContext) {
+    if (mode === 'keywords') return '';
     const text = entryText(e);
-    if (!text || mode === 'keywords') return '';
+    if (!text) return '';
     if (mode === 'snippet') return snippetOf(text);
+    if (getSettings().splitFull) return text;
     // full: cap so a single giant entry still fits into one request
     const cap = Math.max(1000, speed('aiChunkChars') - 2000);
     return text.length > cap ? `${text.slice(0, cap)} …(이하 생략)` : text;
@@ -276,7 +281,23 @@ export function buildAIChunks(need, link = null, mode = undefined) {
         }
     }
     if (cur.length) chunks.push(cur);
-    return chunks;
+    if ((mode ?? getSettings().aiContext) !== 'full' || !getSettings().splitFull) return chunks;
+    const cap = Math.max(1000, maxChars - 2000);
+    return chunks.flatMap(chunk => {
+        if (!chunk.some(g => entryText(g.entry).length > cap)) return [chunk];
+        const parts = [];
+        for (const g of chunk) {
+            const text = entryText(g.entry);
+            if (!text) { parts.push([g]); continue; }
+            for (let i = 0; i < text.length;) {
+                let end = Math.min(i + cap, text.length);
+                if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+                parts.push([{ ...g, content: text.slice(i, end), end }]);
+                i = end;
+            }
+        }
+        return parts;
+    });
 }
 
 export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
@@ -292,7 +313,7 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
             const rel = relatedLines(g.entry, link, langs);
             if (rel.length) lines.push('Related entries (mentioned by this entry):', ...rel);
         }
-        const content = entryContext(g.entry, mode);
+        const content = g.content ?? entryContext(g.entry, mode);
         if (content) lines.push(`Content: ${content}`);
         for (const t of g.texts) { order.push(t); lines.push(`${order.length}. ${t}`); }
     }
@@ -323,8 +344,16 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
     const chunks = buildAIChunks(need, link, mode);
     for (let i = 0; i < chunks.length; i++) {
         if (isCancelled()) break;
-        if (i > 0) await sleep(delay);
+        if (i > 0) await waitForRequest(delay, isCancelled);
+        if (isCancelled()) break;
         const { prompt, order } = buildAIPrompt(chunks[i], langs, link, mode);
+        out.sent ??= new Map();
+        for (const g of chunks[i]) {
+            const actual = mode ?? getSettings().aiContext;
+            const n = g.end ?? (actual === 'full' ? Math.min(entryText(g.entry).length, Math.max(1000, speed('aiChunkChars') - 2000)) : 0);
+            const key = String(g.entry.uid);
+            out.sent.set(key, { mode: actual, length: Math.max(n, out.sent.get(key)?.length || 0) });
+        }
         const json = await callAIJson(prompt, Math.min(8000, 400 + order.length * langs.length * 40));
         order.forEach((t, j) => {
             const row = json[String(j + 1)];
@@ -334,7 +363,8 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
                 if (!need.get(l).has(t)) continue;
                 const v = row[l];
                 const arr = (Array.isArray(v) ? v : (v ? [v] : [])).map(String);
-                out.set(`${l}\0${t}`, arr);
+                const key = l + '\0' + t;
+                out.set(key, [...new Set([...(out.get(key) || []), ...arr.map(cleanResult).filter(Boolean)])]);
                 if (link && arr.length) {
                     const m = link.decided.get(t) ?? new Map();
                     m.set(l, arr.map(cleanResult).filter(Boolean));
@@ -354,7 +384,8 @@ export async function aiTranslateList(texts, lang, progress, isCancelled, out = 
     const delay = speed('aiDelay');
     for (let i = 0; i < texts.length; i += limit) {
         if (isCancelled()) break;
-        if (i > 0) await sleep(delay);
+        if (i > 0) await waitForRequest(delay, isCancelled);
+        if (isCancelled()) break;
         const part = texts.slice(i, i + limit);
         const prompt = [
             `Translate each item literally into ${langEn(lang)} ("${lang}"). This is a back-translation check: give the plain meaning/reading a native speaker would understand, do not guess what the original was.`,

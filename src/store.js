@@ -3,6 +3,23 @@
 import { MAX_UNDO } from './constants.js';
 import { ctx, detectLang, getSettings, norm, save } from './core.js';
 
+// Preserve the first observed spelling set even after manual deletion and re-addition.
+export function rememberOriginals(book, data) {
+    const all = getSettings().originals;
+    const b = all['book:' + book] ??= {};
+    let changed = false;
+    for (const e of Object.values(data.entries)) {
+        for (const f of ['key', 'keysecondary']) {
+            const id = e.uid + ':' + f;
+            if (Object.hasOwn(b, id)) continue;
+            b[id] = (e[f] || []).map(norm);
+            changed = true;
+        }
+    }
+    if (changed) save();
+    return b;
+}
+
 // ---------- undo log + registry ----------
 function pushUndo(rec) {
     const s = getSettings();
@@ -90,30 +107,44 @@ export async function loadCache(book) {
     } catch { return {}; }
 }
 /** Saves the book's last results, or deletes the file when there are none. */
-export async function writeCache(book, cache) {
-    const c = ctx();
-    try {
-        if (!cache.translate && !cache.diag) {
-            await fetch('/api/files/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ path: `user/files/${cacheFile(book)}` }) });
-            return;
+const pending = new Map(), writing = new Map();
+export function writeCache(book, cache) {
+    clearTimeout(pending.get(book)?.timer);
+    pending.delete(book);
+    const task = (writing.get(book) || Promise.resolve()).then(async () => {
+        try {
+            const remove = !cache.translate && !cache.diag;
+            const name = cacheFile(book);
+            const body = remove ? { path: 'user/files/' + name }
+                : { name, data: toBase64Utf8(JSON.stringify({ ...cache, book })) };
+            const res = await fetch('/api/files/' + (remove ? 'delete' : 'upload'), {
+                method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body),
+            });
+            if (!res.ok && !(remove && res.status === 404)) throw new Error('HTTP ' + res.status);
+            return true;
+        } catch (e) {
+            toastr.warning('결과 저장 또는 삭제 실패 · 창을 닫기 전에 다시 시도해 주세요. ' + e.message, book);
+            return false;
         }
-        await fetch('/api/files/upload', {
-            method: 'POST', headers: c.getRequestHeaders(),
-            body: JSON.stringify({ name: cacheFile(book), data: toBase64Utf8(JSON.stringify({ ...cache, book })) }),
-        });
-    } catch (e) { console.warn('[WIKT] cache save failed', e); }
+    });
+    writing.set(book, task);
+    task.finally(() => { if (writing.get(book) === task) writing.delete(book); });
+    return task;
 }
-const cacheTimers = new Map();
 export function writeCacheSoon(book, cache) {
-    clearTimeout(cacheTimers.get(book));
-    cacheTimers.set(book, setTimeout(() => { cacheTimers.delete(book); writeCache(book, cache); }, 1200));
+    clearTimeout(pending.get(book)?.timer);
+    pending.set(book, { cache, timer: setTimeout(() => writeCache(book, cache), 1200) });
+}
+export async function flushCache(book) {
+    const p = pending.get(book);
+    return await (p ? writeCache(book, p.cache) : writing.get(book)) ?? true;
 }
 
 // ---------- background job (one at a time, keeps running after the popup closes) ----------
 export let currentJob = null; // { book, kind, text, cancel, done, popupOpen }
 export const jobRunning = () => !!currentJob && !currentJob.done;
 export function startJob(book, kind) {
-    currentJob = { book, kind, text: '', cancel: false, done: false, popupOpen: true };
+    currentJob = { book, kind, controller: new AbortController(), text: '', cancel: false, done: false, popupOpen: true };
     return currentJob;
 }
 
@@ -126,7 +157,8 @@ function syncOriginal(data, uid, field, value) {
 
 async function saveBook(book, data) {
     const c = ctx();
-    await c.saveWorldInfo(book, data, true);
+    const result = await c.saveWorldInfo(book, data, true);
+    if (result === false || result?.ok === false) throw new Error('로어북 저장 실패');
     c.reloadWorldInfoEditor?.(book);
 }
 
@@ -136,9 +168,10 @@ async function saveBook(book, data) {
  */
 export async function applyOps(book, ops) {
     const c = ctx();
-    const data = await c.loadWorldInfo(book); // fresh copy in case the editor changed it
+    const data = structuredClone(await c.loadWorldInfo(book)); // fresh copy in case the editor changed it
     if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
-    const rec = { time: Date.now(), book, added: {}, removed: {} };
+    rememberOriginals(book, data);
+    const rec = { time: Date.now(), book, added: {}, removed: {}, ownership: {}, empty: [] };
     const langs = new Map();
     let added = 0, removed = 0, kept = 0;
     const groups = new Map();
@@ -160,6 +193,11 @@ export async function applyOps(book, ops) {
         if (f === 'key' && next.length === 0) { kept += del.size; continue; }
         const gone = e[f].filter((k) => del.has(k));
         if (!gone.length && !addNow.length) continue;
+        if (f === 'key' && !e[f].length) rec.empty.push(String(uid));
+        const mine = regGet(book, uid, f);
+        for (const k of gone) if (Object.hasOwn(mine, k)) {
+            (rec.ownership[uid] ??= []).push([f, k, mine[k]]);
+        }
         e[f] = next;
         syncOriginal(data, uid, f, e[f]);
         if (gone.length) { (rec.removed[uid] ??= {})[f] = gone; removed += gone.length; }
@@ -168,6 +206,7 @@ export async function applyOps(book, ops) {
     if (added || removed) {
         await saveBook(book, data);
         pushUndo(rec);
+        regRemove(book, rec.removed);
         regAdd(book, rec.added, (uid, f, w) => langs.get(`${uid}\0${f}\0${w}`) || detectLang(w));
     }
     return { data, added, removed, kept, entries: new Set([...Object.keys(rec.added), ...Object.keys(rec.removed)]).size };
@@ -181,27 +220,53 @@ export async function undoLast() {
     const count = (w) => Object.values(w || {}).reduce((a, x) => a + Object.values(x).reduce((b, y) => b + y.length, 0), 0);
     const nAdd = count(rec.added), nDel = count(rec.removed);
     const parts = [nAdd ? `추가한 키워드 ${nAdd}개 지우기` : null, nDel ? `삭제한 키워드 ${nDel}개 다시 넣기` : null].filter(Boolean).join(', ');
-    const ok = await c.Popup.show.confirm('되돌리기', `[${rec.book}] ${new Date(rec.time).toLocaleString()} 작업을 되돌려요: ${parts}. (그 뒤에 직접 바꾼 키워드는 그대로 둬요)`);
+    const ok = await c.Popup.show.confirm('되돌리기', `[${rec.book}] ${new Date(rec.time).toLocaleString()} 작업을 되돌려요: ${parts}. (같은 단어를 직접 다시 넣었다면 구분이 어려워요.)`);
     if (!ok) return null;
-    const data = await c.loadWorldInfo(rec.book);
-    if (!data?.entries) { toastr.error(`로어북 "${rec.book}"을 찾지 못했어요. 이 기록은 건너뛸게요.`); popUndo(); return null; }
+    const data = structuredClone(await c.loadWorldInfo(rec.book));
+    if (!data?.entries) { toastr.error(`로어북 "${rec.book}"을 찾지 못했어요. 기록을 유지했어요.`); return null; }
+    const originals = rememberOriginals(rec.book, data);
+    const restore = {}, langs = new Map();
+    let skipped = 0, changed = 0;
     const uids = new Set([...Object.keys(rec.added || {}), ...Object.keys(rec.removed || {})]);
     for (const uid of uids) {
         const e = data.entries[uid];
-        if (!e) continue;
+        if (!e) { skipped++; continue; }
         const fields = new Set([...Object.keys(rec.added?.[uid] || {}), ...Object.keys(rec.removed?.[uid] || {})]);
         for (const f of fields) {
             if (!Array.isArray(e[f])) e[f] = [];
             const del = new Set(rec.added?.[uid]?.[f] || []);
-            e[f] = e[f].filter((k) => !del.has(k));
-            const seen = new Set(e[f].map(norm));
-            for (const k of rec.removed?.[uid]?.[f] || []) if (!seen.has(norm(k))) { e[f].push(k); seen.add(norm(k)); }
-            syncOriginal(data, uid, f, e[f]);
+            const locked = new Set(originals[uid + ':' + f]);
+            const next = e[f].filter(k => {
+                if (!del.has(k)) return true;
+                if (!getSettings().allowOriginalUndo && locked.has(norm(k))) { skipped++; return true; }
+                return false;
+            });
+            const seen = new Set(next.map(norm));
+            for (const k of rec.removed?.[uid]?.[f] || []) {
+                if (seen.has(norm(k))) continue;
+                next.push(k);
+                seen.add(norm(k));
+                const own = rec.ownership?.[uid]?.find(([field, word]) => field === f && word === k);
+                if (own) {
+                    ((restore[uid] ??= {})[f] ??= []).push(k);
+                    langs.set(JSON.stringify([uid, f, k]), own[2]);
+                }
+            }
+            if (f === 'key' && e[f].length && !next.length && !rec.empty?.includes(uid)) {
+                skipped += e[f].length;
+                continue;
+            }
+            if (JSON.stringify(next) === JSON.stringify(e[f])) continue;
+            changed++;
+            e[f] = next;
+            syncOriginal(data, uid, f, next);
         }
     }
-    await saveBook(rec.book, data);
+    if (skipped && !await c.Popup.show.confirm('보호 또는 변경된 항목', '원본·마지막 키워드 또는 사라진 엔트리 ' + skipped + '건은 건너뛰고 이 기록을 처리할까요? 취소하면 기록이 유지돼요.')) return null;
+    if (changed) await saveBook(rec.book, data);
     popUndo();
     regRemove(rec.book, rec.added);
-    toastr.success(`되돌렸어요. (${parts})`, rec.book);
+    regAdd(rec.book, restore, (id, field, k) => langs.get(JSON.stringify([id, field, k])));
+    toastr.success('되돌리기 처리 · 변경 ' + changed + '개 칸 · 보호/건너뜀 ' + skipped + '건', rec.book);
     return { book: rec.book, data };
 }

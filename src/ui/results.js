@@ -133,14 +133,14 @@ export function buildResults(ui) {
         const mode = r.seen?.mode || 'none';
         const n = r.seen?.chars || s.contentChars;
         const cfg = r.seen?.snippet || { by: 'chars', start: 0, chars: n, sections: [] };
-        const label = mode === 'full' ? 'AI가 읽은 본문 (전문)'
+        const label = mode === 'full' ? (r.seen.length == null ? '현재 본문 (과거 전송 범위 미상)' : '전문 전송 범위 · 앞 ' + r.seen.length + '자 / 현재 ' + text.length + '자')
             : mode === 'snippet' ? `AI가 읽은 본문 (${snippetLabel(cfg)})`
                 : mode === 'keywords' ? `본문 앞 ${n}자 · AI에게는 안 보냈어요`
                     : `본문 앞 ${n}자 · 번역기에는 안 보냈어요`;
         const terms = [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
             .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
         const quote = el('div', { class: 'wikt-quote' });
-        const short = mode === 'full' ? text : mode === 'snippet' ? snippetOf(text, cfg) : text.slice(0, n);
+        const short = mode === 'full' ? text.slice(0, r.seen.length) : mode === 'snippet' ? snippetOf(text, cfg) : text.slice(0, n);
         const show = (full) => {
             quote.replaceChildren(...markTerms(full ? text : short, terms));
             if (!full && short.length < text.length) quote.append(' …');
@@ -152,10 +152,10 @@ export function buildResults(ui) {
         return el('details', { class: 'wikt-seen', open: true }, el('summary', { text: label }), quote, more);
     }
 
-    clearTransBtn.addEventListener('click', () => {
+    clearTransBtn.addEventListener('click', async () => {
         if (ui.blocked()) return;
+        if (!await ui.dropCache('translate')) return;
         state.rows = [];
-        ui.dropCache('translate');
         ui.renderPreview();
         ui.status.textContent = '저장된 번역 결과를 지웠어요.';
     });

@@ -23,13 +23,21 @@ export function buildDiagPrompt(entries, text) {
     ].filter((x) => x !== '').join('\n');
 }
 
-/** Splits messages into text blocks of at most maxChars (a single long message is trimmed). */
+/** Splits messages into text blocks of at most maxChars (a single long message is split). */
 export function chunkMessages(msgs, maxChars) {
     const out = [];
     let cur = '';
     for (const m of msgs) {
-        let line = `#${m.id} ${m.name}: ${m.text.replace(/\s+\n/g, '\n')}`;
-        if (line.length > maxChars) line = line.slice(0, maxChars);
+        const head = ('#' + m.id + ' ' + m.name + ': ').slice(0, Math.floor(maxChars / 2));
+        let rest = m.text.replace(/\s+\n/g, '\n');
+        while (head.length + rest.length > maxChars) {
+            if (cur) { out.push(cur); cur = ''; }
+            let end = maxChars - head.length;
+            if (end > 1 && /[\uD800-\uDBFF]/.test(rest[end - 1])) end--;
+            out.push(head + rest.slice(0, end));
+            rest = rest.slice(end);
+        }
+        const line = head + rest;
         if (cur && cur.length + line.length + 2 > maxChars) { out.push(cur); cur = ''; }
         cur += (cur ? '\n\n' : '') + line;
     }

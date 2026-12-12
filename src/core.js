@@ -3,6 +3,20 @@ import { MODULE, OLD_DEFAULT_RULES, PROVIDER_CARDS, SPEED_DEFAULTS, SPEED_LIMITS
 
 export const ctx = () => SillyTavern.getContext();
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export function waitForRequest(ms, cancelled) {
+    const signal = cancelled.signal;
+    if (!signal) return sleep(ms);
+    if (signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+        const timer = setTimeout(finish, ms);
+        function finish() {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+        }
+        signal.addEventListener('abort', finish, { once: true });
+    });
+}
 export function clampInt(v, min, max, def) {
     const n = Number(v);
     if (!Number.isFinite(n)) return def;
