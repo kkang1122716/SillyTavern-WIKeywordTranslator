@@ -1,7 +1,9 @@
 // Translate tab, steps 1–4: which entries, which languages, how, check and run.
 import { AI_CONTEXTS, AI_CONTEXT_SHORT, AI_SYSTEM, LANGS, PROVIDER_CARDS, langLabel } from '../constants.js';
-import { RE_HAN, RE_LETTER, alreadyInLang, chatMessages, clampInt, cleanResult, countHits, detectLang, el, entryTitle, hasKeywords, isRegexKey, keyFields, norm, save, titleKeyword } from '../core.js';
+import { RE_HAN, RE_LETTER, alreadyInLang, chatMessages, cleanResult, countHits, detectLang, el, entryTitle, hasKeywords, isRegexKey, keyFields, norm, save, titleKeyword } from '../core.js';
 import { extractAliases } from '../names.js';
+import { snippetConfig, snippetLabel } from '../snippet.js';
+import { buildSnippetPicker } from './snippet-picker.js';
 import { writeCache } from '../store.js';
 import { aiTranslateList, aiTranslateNeed, buildAIChunks, buildAIPrompt, eachAdd, freeTranslate, freeTranslateNeed, isSuspicious, makeLinkContext, markInconsistent } from '../translate.js';
 import { checkSetting, fold, langChecks, radios, selectSetting, step } from './controls.js';
@@ -46,10 +48,13 @@ export function buildTranslateTab(ui) {
     // what the AI gets to see when translating
     const ctxRadios = radios('wikt_ctx', s.aiContext, Object.entries(AI_CONTEXTS).map(([k, label]) => [k, AI_CONTEXT_SHORT[k], label]),
         (k) => { s.aiContext = k; save(); updateVisibility(); });
-    const snippetNum = el('input', { class: 'text_pole wikt-num', type: 'number', min: 50, max: 5000, step: 50, value: s.contentChars });
-    snippetNum.addEventListener('input', () => { s.contentChars = clampInt(snippetNum.value, 50, 5000, 300); save(); updateVisibility(); });
-    snippetNum.addEventListener('change', () => { snippetNum.value = s.contentChars; });
-    const snippetBox = el('span', { class: 'wikt-inline' }, '본문 앞 ', snippetNum, '자까지');
+    const picker = buildSnippetPicker(ui, () => updateSummaries());
+    const snippetBox = picker.box;
+    ui.refreshSnippet = () => { if (s.aiContext === 'snippet') picker.refresh(); };
+    // experimental: keywords only first, content only for the keywords the AI was unsure about
+    const cheapCb = checkSetting('cheapRetry', updateVisibility);
+    const cheapBox = el('label', { class: 'wikt-check' }, cheapCb, el('span', {}, el('span', { text: '저렴하게 (실험판)' }),
+        el('small', { class: 'wikt-note', text: '먼저 키워드만 보내서 번역하고, AI가 헷갈린다고 한 키워드나 답이 빈 키워드만 위에서 고른 본문을 붙여 다시 물어봐요. 엔트리가 많을 때 토큰이 크게 줄어요. AI가 틀렸는데 헷갈린다고 안 하면 그대로 남을 수 있어요.' })));
     const ctxNote = el('small', { class: 'wikt-note' });
     const linkCb = checkSetting('aiLinked', updateVisibility);
     const ctxBox = el('div', { class: 'wikt-ctxbox' },
@@ -57,6 +62,7 @@ export function buildTranslateTab(ui) {
         el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': 'AI에게 보낼 정보' }, ctxRadios),
         snippetBox,
         ctxNote,
+        cheapBox,
         el('label', { class: 'wikt-check' }, linkCb, el('span', {}, el('span', { text: '엔트리 연결 고려' }),
             el('small', { class: 'wikt-note', text: '로어북 전체 목록 + 이 엔트리가 언급하는 다른 엔트리 + 이미 정한 번역을 같이 보내서, 서로 연결된 이름을 일관되게 번역해요 (예: 화산 → 华山이면 화산파 → 华山派). 많이 언급되는 엔트리부터 번역해요. 요청마다 목록이 붙어서 토큰이 조금 늘어요.' }))));
     const hintBox = el('div', { class: 'wikt-hint' }, el('div', { class: 'wikt-label', text: '세계관 메모 (선택)' }), hintArea);
@@ -80,7 +86,8 @@ export function buildTranslateTab(ui) {
 
     // AI is used for translating (main or cross-check) / at all (incl. AI back-translation)
     const aiTranslates = () => s.provider === 'ai' || (s.verifyCompare && s.provider !== 'ai');
-    const snippetText = () => (s.aiContext === 'snippet' ? ` 앞 ${s.contentChars}자` : '');
+    const snippetText = () => (s.aiContext === 'snippet' ? ` ${snippetLabel()}` : '');
+    const cheapOn = () => s.cheapRetry && s.aiContext !== 'keywords';
     ui.updateVisibility = () => {
         updateSummaries();
         const otherIsAI = s.provider !== 'ai';
@@ -92,6 +99,8 @@ export function buildTranslateTab(ui) {
         hintBox.style.display = usesAI ? '' : 'none';
         aiInfo.textContent = usesAI ? `AI 연결: ${ui.profileName()} · 바꾸려면 설정 탭` : '';
         snippetBox.style.display = s.aiContext === 'snippet' ? '' : 'none';
+        cheapBox.style.display = s.aiContext === 'keywords' ? 'none' : '';
+        ui.refreshSnippet();
         ctxBox.classList.toggle('wikt-dim', !aiTranslates());
         ctxNote.textContent = !aiTranslates()
             ? 'Google/Bing은 키워드를 한 단어씩 따로 번역해서 이 선택이 적용되지 않아요. 고유명사가 중요하면 번역 방식을 AI로 바꾸거나 교차 비교(AI)를 켜 주세요.'
@@ -107,14 +116,14 @@ export function buildTranslateTab(ui) {
     const runSum = el('div', { class: 'wikt-runsum' });
     function updateSummaries() {
         aiFoldSum.textContent = aiTranslates()
-            ? [AI_CONTEXT_SHORT[s.aiContext] + snippetText(),
+            ? [AI_CONTEXT_SHORT[s.aiContext] + snippetText(), cheapOn() ? '저렴하게(실험판)' : null,
                 `연결 고려 ${s.aiLinked ? '켬' : '끔'}`, s.aiHint.trim() ? '메모 있음' : null].filter(Boolean).join(' · ')
             : 'AI 번역이나 AI 교차 비교를 쓸 때만 적용돼요';
         verifyFoldSum.textContent = [s.verifyBack ? `역번역 ${s.backProvider === 'ai' ? 'AI' : '무료'}` : '역번역 끔',
             `교차 비교 ${s.verifyCompare ? '켬' : '끔'}`].join(' · ');
         const langs = LANGS.filter((l) => s.langs.includes(l.code)).map((l) => l.label.replace('중국어 ', ''));
         const who = state.scope === 'pick' ? `선택한 엔트리 ${state.picked.size}개` : '전체 엔트리';
-        const how = PROVIDER_CARDS[s.provider]?.[0] + (s.provider === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${snippetText()})` : '');
+        const how = PROVIDER_CARDS[s.provider]?.[0] + (s.provider === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${snippetText()}${cheapOn() ? ', 저렴하게' : ''})` : '');
         runSum.replaceChildren(
             el('div', {}, el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.'),
             el('small', { class: 'wikt-note', text: [how, s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
@@ -170,8 +179,8 @@ export function buildTranslateTab(ui) {
         }
         ui.renderPickList();
     }
-    const updatePickCount = () => { pickCount.textContent = `${state.picked.size}개 선택`; };
-    const onScope = () => { state.scope = scopePick.checked ? 'pick' : 'all'; pickBox.style.display = state.scope === 'pick' ? '' : 'none'; };
+    const updatePickCount = () => { pickCount.textContent = `${state.picked.size}개 선택`; ui.refreshSnippet(); };
+    const onScope = () => { state.scope = scopePick.checked ? 'pick' : 'all'; pickBox.style.display = state.scope === 'pick' ? '' : 'none'; ui.refreshSnippet(); };
     scopeAll.addEventListener('change', onScope);
     scopePick.addEventListener('change', onScope);
     filterInput.addEventListener('input', ui.renderPickList);
@@ -230,12 +239,18 @@ export function buildTranslateTab(ui) {
             const uniq = new Set([...need.values()].flatMap((m) => [...m.keys()]));
             const langsUsed = [...need.keys()].filter((l) => need.get(l).size);
             const link = makeLink();
-            const chunks = buildAIChunks(need, link);
-            const chars = chunks.reduce((a, g) => a + AI_SYSTEM.length + buildAIPrompt(g, langsUsed, link).prompt.length, 0);
+            const cheap = aiMain && cheapOn();
+            const sizeOf = (mode) => {
+                const chunks = buildAIChunks(need, link, mode);
+                return { n: chunks.length, chars: chunks.reduce((a, g) => a + AI_SYSTEM.length + buildAIPrompt(g, langsUsed, link, mode).prompt.length, 0) };
+            };
+            const first = sizeOf(cheap ? 'keywords' : undefined);
             const uses = [aiMain ? '번역' : null, aiCompare ? '교차 비교' : null, aiBack ? '역번역' : null].filter(Boolean).join(' + ');
-            const what = `키워드 ${uniq.size}개 + 엔트리 제목` + ({ keywords: ' (본문 X)', snippet: ` + 본문 앞 ${s.contentChars}자`, full: ' + 월드인포 전문' })[s.aiContext] +
+            const what = `키워드 ${uniq.size}개 + 엔트리 제목` + (cheap ? ' (먼저 본문 없이)' : ({ keywords: ' (본문 X)', snippet: ` + 본문 ${snippetLabel()}`, full: ' + 월드인포 전문' })[s.aiContext]) +
                 (link ? ' + 로어북 목록·연결' : '');
-            const msg = `${ui.profileName()}로 AI ${uses}을 해요.\n번역 단계: ${what}, 요청 ${chunks.length}번 · 약 ${chars.toLocaleString()}자` +
+            const full = cheap ? sizeOf(undefined) : null;
+            const msg = `${ui.profileName()}로 AI ${uses}을 해요.\n번역 단계: ${what}, 요청 ${first.n}번 · 약 ${first.chars.toLocaleString()}자` +
+                (cheap ? `\n헷갈린 키워드만 본문(${s.aiContext === 'full' ? '전문' : snippetLabel()})을 붙여 한 번 더 물어봐요. 전부 본문과 보내면 약 ${full.chars.toLocaleString()}자예요.` : '') +
                 (aiBack ? '\n역번역 단계: 번역 결과 개수만큼 추가 요청' : '') + '\n진행할까요?';
             const ok = await c.Popup.show.confirm('AI 사용 확인', msg);
             if (!ok) return;
@@ -245,10 +260,31 @@ export function buildTranslateTab(ui) {
         const book = state.book, cache = state.cache;
         const isCancelled = ui.isCancelled;
         const results = new Map();
+        const withContent = new Set(); // cheap mode: entries whose content was sent in the second round
         let other = null;
         try {
             if (!total) { /* only other names from the content this time */ }
-            else if (aiMain) await aiTranslateNeed(need, ui.phase('AI 번역 중', total), isCancelled, results, makeLink());
+            else if (aiMain && cheapOn()) {
+                // experimental cheap mode: keywords only, then content only for what the AI was unsure about or left empty
+                const link = makeLink();
+                await aiTranslateNeed(need, ui.phase('AI 번역 중 (본문 없이)', total), isCancelled, results, link, 'keywords');
+                const retry = new Map([...need.keys()].map((l) => [l, new Map()]));
+                for (const [l, m] of need) {
+                    for (const [t, e] of m) {
+                        const got = results.get(`${l}\0${t}`);
+                        if (results.has(`?\0${t}`) || !got || !got.some((x) => cleanResult(x))) retry.get(l).set(t, e);
+                    }
+                }
+                const nRetry = [...retry.values()].reduce((a, m) => a + m.size, 0);
+                if (nRetry && !isCancelled()) {
+                    for (const m of retry.values()) for (const t of m.keys()) results.delete(`?\0${t}`);
+                    const again = new Map();
+                    await ui.gap('ai');
+                    await aiTranslateNeed(retry, ui.phase('헷갈린 키워드만 본문과 다시', nRetry), isCancelled, again, link);
+                    for (const [k, v] of again) if (k.startsWith('?\0') || (Array.isArray(v) && v.length)) results.set(k, v);
+                    for (const m of retry.values()) for (const e of m.values()) withContent.add(String(e.uid));
+                }
+            } else if (aiMain) await aiTranslateNeed(need, ui.phase('AI 번역 중', total), isCancelled, results, makeLink());
             else await freeTranslateNeed(provider, need, ui.phase('번역 중', total), isCancelled, results);
 
             if (total && s.verifyCompare && !isCancelled()) {
@@ -266,7 +302,9 @@ export function buildTranslateTab(ui) {
         // translations that came out the same as a keyword the entry already has (陳宮 in Japanese = 陳宮 in Chinese)
         const sameAsKey = new Map(); // lang → Set(word)
         for (const e of targets) {
-            const row = { uid: String(e.uid), title: entryTitle(e), adds: {}, seen: { mode: total && (aiMain || aiCompare) ? s.aiContext : 'none', chars: s.contentChars } };
+            const sent = !total || !(aiMain || aiCompare) ? 'none'
+                : aiMain && cheapOn() && !aiCompare && !withContent.has(String(e.uid)) ? 'keywords' : s.aiContext;
+            const row = { uid: String(e.uid), title: entryTitle(e), adds: {}, seen: { mode: sent, chars: s.contentChars, snippet: snippetConfig(s) } };
             for (const f of fields) {
                 const have = new Set(['key', 'keysecondary'].flatMap((x) => e[x] || []).map(norm));
                 const seen = new Set((e[f] || []).map(norm));

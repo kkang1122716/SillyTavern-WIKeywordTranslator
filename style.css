@@ -182,3 +182,11 @@
 .wikt-clean summary { cursor: pointer; font-weight: bold; }
 .wikt-clean > .wikt-row, .wikt-clean > small { margin-top: 6px; }
 .wikt-wd { margin-top: 6px; }
+
+/* "본문 일부" picker */
+.wikt-snippick { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
+.wikt-snipview { max-height: 18em; cursor: text; user-select: text; }
+.wikt-snipview mark { padding: 0; border-radius: 0; }
+.wikt-snip-head { cursor: pointer; text-decoration: underline dotted; }
+.wikt-snip-head:hover { opacity: 0.8; }
+.wikt-secchips { margin: 2px 0; }

@@ -1,6 +1,7 @@
 // Translation: free translators (Google/Bing via ST server), AI requests and prompts,
 // links between entries, and the checks shown on results.
 import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
+import { snippetOf } from './snippet.js';
 import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, sleep, speed } from './core.js';
 
 // ---------- free translation (Google / Bing via ST server) ----------
@@ -120,12 +121,11 @@ export async function callAIJson(prompt, maxTokens, system) {
     }
 }
 
-/** Entry content sent with AI translation, per the "보낼 정보" choice ('' for keywords only). */
-function entryContext(e) {
-    const s = getSettings();
+/** Entry content sent with AI translation, per the "보낼 정보" choice ('' for keywords only). `mode` overrides the setting. */
+function entryContext(e, mode = getSettings().aiContext) {
     const text = entryText(e);
-    if (!text || s.aiContext === 'keywords') return '';
-    if (s.aiContext === 'snippet') return text.slice(0, clampInt(s.contentChars, 50, 5000, 300));
+    if (!text || mode === 'keywords') return '';
+    if (mode === 'snippet') return snippetOf(text);
     // full: cap so a single giant entry still fits into one request
     const cap = Math.max(1000, speed('aiChunkChars') - 2000);
     return text.length > cap ? `${text.slice(0, cap)} …(이하 생략)` : text;
@@ -249,7 +249,7 @@ export function isSuspicious(a) {
 }
 
 /** Groups need-map keywords by entry and splits them into request-sized chunks (by keyword count and size). */
-export function buildAIChunks(need, link = null) {
+export function buildAIChunks(need, link = null, mode = undefined) {
     const limit = speed('aiBatch');
     const maxChars = speed('aiChunkChars');
     const byText = new Map(); // text → entry (first one wins)
@@ -266,7 +266,7 @@ export function buildAIChunks(need, link = null) {
     if (link) ordered.sort(byIndeg(link, (g) => g.entry.uid));
     const budget = link ? Math.max(2000, maxChars - link.overview.length) : maxChars;
     for (const g of ordered) {
-        const ctxSize = entryContext(g.entry).length + 200 + (link ? 120 * Math.min(8, link.links.get(String(g.entry.uid))?.size || 0) : 0);
+        const ctxSize = entryContext(g.entry, mode).length + 200 + (link ? 120 * Math.min(8, link.links.get(String(g.entry.uid))?.size || 0) : 0);
         // keep an entry's keywords together, but never let one huge entry blow past the limit
         for (let i = 0; i < g.texts.length; i += limit) {
             const piece = { entry: g.entry, texts: g.texts.slice(i, i + limit) };
@@ -279,7 +279,7 @@ export function buildAIChunks(need, link = null) {
     return chunks;
 }
 
-export function buildAIPrompt(groups, langs, link = null) {
+export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
     const s = getSettings();
     const langDesc = langs.map((l) => `"${l}" (${langEn(l)})`).join(', ');
     const lines = [];
@@ -292,7 +292,7 @@ export function buildAIPrompt(groups, langs, link = null) {
             const rel = relatedLines(g.entry, link, langs);
             if (rel.length) lines.push('Related entries (mentioned by this entry):', ...rel);
         }
-        const content = entryContext(g.entry);
+        const content = entryContext(g.entry, mode);
         if (content) lines.push(`Content: ${content}`);
         for (const t of g.texts) { order.push(t); lines.push(`${order.length}. ${t}`); }
     }
@@ -317,14 +317,14 @@ export function buildAIPrompt(groups, langs, link = null) {
 }
 
 /** need: Map(lang → Map(text → entry)); fills out: Map(`${lang}\0${text}` → string[]) */
-export async function aiTranslateNeed(need, progress, isCancelled, out = new Map(), link = null) {
+export async function aiTranslateNeed(need, progress, isCancelled, out = new Map(), link = null, mode = undefined) {
     const delay = speed('aiDelay');
     const langs = [...need.keys()].filter((l) => need.get(l).size);
-    const chunks = buildAIChunks(need, link);
+    const chunks = buildAIChunks(need, link, mode);
     for (let i = 0; i < chunks.length; i++) {
         if (isCancelled()) break;
         if (i > 0) await sleep(delay);
-        const { prompt, order } = buildAIPrompt(chunks[i], langs, link);
+        const { prompt, order } = buildAIPrompt(chunks[i], langs, link, mode);
         const json = await callAIJson(prompt, Math.min(8000, 400 + order.length * langs.length * 40));
         order.forEach((t, j) => {
             const row = json[String(j + 1)];

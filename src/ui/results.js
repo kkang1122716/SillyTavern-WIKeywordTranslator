@@ -2,6 +2,7 @@
 import { langLabel } from '../constants.js';
 import { detectLang, el, entryText, isRegexKey, markTerms, splitInput } from '../core.js';
 import { backOk, cmpOk, isSuspicious } from '../translate.js';
+import { snippetLabel, snippetOf } from '../snippet.js';
 import { step } from './controls.js';
 
 export function buildResults(ui) {
@@ -131,14 +132,15 @@ export function buildResults(ui) {
         if (!text) return el('small', { class: 'wikt-note', text: '본문 없음' });
         const mode = r.seen?.mode || 'none';
         const n = r.seen?.chars || s.contentChars;
+        const cfg = r.seen?.snippet || { by: 'chars', start: 0, chars: n, sections: [] };
         const label = mode === 'full' ? 'AI가 읽은 본문 (전문)'
-            : mode === 'snippet' ? `AI가 읽은 본문 (앞 ${n}자)`
+            : mode === 'snippet' ? `AI가 읽은 본문 (${snippetLabel(cfg)})`
                 : mode === 'keywords' ? `본문 앞 ${n}자 · AI에게는 안 보냈어요`
                     : `본문 앞 ${n}자 · 번역기에는 안 보냈어요`;
         const terms = [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
             .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
         const quote = el('div', { class: 'wikt-quote' });
-        const short = mode === 'full' ? text : text.slice(0, n);
+        const short = mode === 'full' ? text : mode === 'snippet' ? snippetOf(text, cfg) : text.slice(0, n);
         const show = (full) => {
             quote.replaceChildren(...markTerms(full ? text : short, terms));
             if (!full && short.length < text.length) quote.append(' …');

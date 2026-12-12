@@ -78,6 +78,10 @@ export const defaultSettings = Object.freeze({
     aiRules: '',        // '' = DEFAULT_RULES
     aiContext: 'keywords', // what AI translation sees: 'keywords' | 'snippet' | 'full'
     contentChars: 300,  // snippet length for aiContext 'snippet'
+    contentStart: 0,    // snippet start offset (characters)
+    snippetBy: 'chars', // 'chars' (start + length) | 'sections' (chosen sub-headings, front chars when an entry has none)
+    snippetSections: [], // heading titles for snippetBy 'sections'
+    cheapRetry: false,  // experimental: keywords only first, then content only for keywords the AI was unsure about
     aiLinked: true,     // share book overview, related entries and decided translations between requests
     overviewChars: 4000, // max size of the book overview sent with each AI request
     verifyBack: false,

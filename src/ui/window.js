@@ -203,6 +203,7 @@ export async function openTranslator(presetBook) {
         ui.clearWD();
         ui.refreshDiagBadge();
         await ui.restoreFromCache();
+        ui.refreshSnippet?.();
         if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
     };
 
