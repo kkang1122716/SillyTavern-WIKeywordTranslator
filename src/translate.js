@@ -143,19 +143,29 @@ const plainKeys = (e) => (e.key || []).filter((k) => !isRegexKey(k));
 export function makeLinkContext(entries) {
     const s = getSettings();
     const byUid = new Map(entries.map((e) => [String(e.uid), e]));
-    const keyIndex = [];
+    // keywords grouped by their first two characters, so each entry's text is read once
+    // instead of once per keyword of the whole book (a 1000-entry book took seconds and froze the window)
+    const keyIndex = new Map(); // first 2 chars → [{ uid, n }]
     for (const e of entries) {
         for (const k of plainKeys(e)) {
             const n = norm(k);
-            if (n.length >= 2) keyIndex.push({ uid: String(e.uid), n });
+            if (n.length < 2) continue;
+            const head = n.slice(0, 2);
+            if (!keyIndex.has(head)) keyIndex.set(head, []);
+            keyIndex.get(head).push({ uid: String(e.uid), n });
         }
     }
     const links = new Map();
     const indeg = new Map();
     for (const e of entries) {
         const hay = norm(`${e.comment || ''}\n${e.content || ''}`);
+        const self = String(e.uid);
         const set = new Set();
-        for (const { uid, n } of keyIndex) if (uid !== String(e.uid) && hay.includes(n)) set.add(uid);
+        for (let i = 0; i < hay.length - 1; i++) {
+            const cands = keyIndex.get(hay.slice(i, i + 2));
+            if (!cands) continue;
+            for (const { uid, n } of cands) if (uid !== self && !set.has(uid) && hay.startsWith(n, i)) set.add(uid);
+        }
         links.set(String(e.uid), set);
         for (const u of set) indeg.set(u, (indeg.get(u) || 0) + 1);
     }
@@ -201,13 +211,15 @@ export function* eachAdd(rows) {
  * Both sides get flagged, since either could be the wrong one.
  */
 export function markInconsistent(rows, results, langs) {
-    const list = [...new Set([...eachAdd(rows)].map((a) => a.src))].filter((x) => norm(x).length >= 2);
+    // normalize once: this compares every keyword with every other one
+    const list = [...new Set([...eachAdd(rows)].map((a) => a.src))]
+        .map((x) => ({ x, n: norm(x), sc: scriptOf(x) })).filter((o) => o.n.length >= 2);
     const tr = (src, l) => (results.get(`${l}\0${src}`) || []).map(cleanResult).filter(Boolean);
     const issues = new Map(); // `${src}\0${lang}` → [messages]
     const add = (src, l, msg) => { const k = `${src}\0${l}`; if (!issues.has(k)) issues.set(k, []); issues.get(k).push(msg); };
-    for (const long of list) {
-        for (const short of list) {
-            if (short === long || !norm(long).includes(norm(short)) || scriptOf(short) !== scriptOf(long)) continue;
+    for (const { x: long, n: ln, sc } of list) {
+        for (const { x: short, n: sn, sc: ssc } of list) {
+            if (short === long || ssc !== sc || sn.length >= ln.length || !ln.includes(sn)) continue;
             for (const l of langs) {
                 const tl = tr(long, l), ts = tr(short, l);
                 if (!tl.length || !ts.length) continue;
