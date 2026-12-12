@@ -41,7 +41,7 @@ export async function openTranslator(presetBook) {
     /** Diagnose targets: entries with primary keywords. */
     ui.targetEntries = () => ui.entriesOf(state.data).filter((e) => inScope(e) && (e.key || []).length);
     /** Translate targets: entries with only secondary keywords or no keywords at all are included too. */
-    ui.translationPool = () => ui.entriesOf(state.data).filter(e => !e.constant || s.includeConstant);
+    ui.translationPool = () => ui.entriesOf(state.data).filter(e => !e.constant || (s.includeConstant && String(e.uid) !== state.rosterId));
     ui.translateTargets = () => ui.translationPool().filter(e => state.scope === 'all' || state.picked.has(String(e.uid)));
     ui.profileName = () => {
         const p = getProfiles().find((x) => x.id === s.aiProfile);
@@ -230,6 +230,7 @@ export async function openTranslator(presetBook) {
         const book = state.book, generation = state.generation = Symbol();
         state.loading = true;
         state.data = null;
+        state.rosterId = null;
         state.cache = {};
         try {
             const data = await c.loadWorldInfo(book);
@@ -240,6 +241,7 @@ export async function openTranslator(presetBook) {
             if (generation !== state.generation) return;
             state.missing = [];
             state.picked.clear();
+            ui.resetRoster();
             state.rows = [];
             ui.renderPreview();
             ui.status.textContent = '';

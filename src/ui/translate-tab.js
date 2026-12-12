@@ -5,7 +5,7 @@ import { extractAliases } from '../names.js';
 import { snippetConfig, snippetLabel } from '../snippet.js';
 import { buildSnippetPicker } from './snippet-picker.js';
 import { flushCache, writeCache } from '../store.js';
-import { aiTranslateList, aiTranslateNeed, buildAIChunks, buildAIPrompt, eachAdd, freeTranslate, freeTranslateNeed, isSuspicious, makeLinkContext, markInconsistent } from '../translate.js';
+import { aiTranslateList, aiTranslateNeed, buildAIChunks, buildAIPrompt, eachAdd, freeTranslate, freeTranslateNeed, isSuspicious, makeLinkContext, markInconsistent, rosterLookup } from '../translate.js';
 import { checkSetting, fold, langChecks, radios, selectSetting, step } from './controls.js';
 
 export function buildTranslateTab(ui) {
@@ -57,12 +57,30 @@ export function buildTranslateTab(ui) {
         el('small', { class: 'wikt-note', text: '먼저 키워드만 보내서 번역하고, AI가 헷갈린다고 한 키워드나 답이 빈 키워드만 위에서 고른 본문을 붙여 다시 물어봐요. 엔트리가 많을 때 토큰이 크게 줄어요. AI가 틀렸는데 헷갈린다고 안 하면 그대로 남을 수 있어요.' })));
     const ctxNote = el('small', { class: 'wikt-note' });
     const linkCb = checkSetting('aiLinked', updateVisibility);
+    const roster = el('select', { class: 'text_pole', 'aria-label': '상시 명부 참고' });
+    const rosterBox = el('div', {},
+        el('div', { class: 'wikt-label', text: '상시 명부 참고 (선택)' }), roster,
+        el('small', { class: 'wikt-note', text: '선택한 파란불은 번역하지 않아요. 키워드만 모드에서도 일치하는 명부 구절과 주변 설명을 AI에 보내요. 입력 비용이 늘 수 있어요.' }));
+    ui.resetRoster = () => {
+        const options = ui.entriesOf(state.data).filter(e => e.constant && entryText(e));
+        roster.replaceChildren(el('option', { value: '', text: options.length ? '참고 안 함' : '참고할 파란불 없음' }),
+            ...options.map(e => el('option', { value: String(e.uid), text: entryTitle(e) + ' (#' + e.uid + ')' })));
+        roster.value = '';
+        roster.disabled = !options.length;
+    };
+    roster.addEventListener('change', () => {
+        state.rosterId = roster.value || null;
+        state.picked.delete(state.rosterId);
+        ui.renderPickList();
+        ui.updateVisibility();
+    });
     const ctxBox = el('div', { class: 'wikt-ctxbox' },
         el('div', { class: 'wikt-label', text: 'AI에게 보낼 정보' }),
         el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': 'AI에게 보낼 정보' }, ctxRadios),
         snippetBox,
         ctxNote,
         cheapBox,
+        rosterBox,
         el('label', { class: 'wikt-check' }, checkSetting('perEntry'),
             '같은 단어도 엔트리별로 구분 (AI 번역·비교 비용 증가 가능)'),
         el('label', { class: 'wikt-check' }, linkCb, el('span', {}, el('span', { text: '엔트리 연결 고려' }),
@@ -109,6 +127,7 @@ export function buildTranslateTab(ui) {
         hintBox.style.display = usesAI ? '' : 'none';
         aiInfo.textContent = usesAI ? `AI 연결: ${ui.profileName()} · 바꾸려면 설정 탭` : '';
         snippetBox.style.display = s.aiContext === 'snippet' ? '' : 'none';
+        rosterBox.style.display = aiTranslates() || state.rosterId ? '' : 'none';
         cheapBox.style.display = s.aiContext === 'keywords' ? 'none' : '';
         ui.refreshSnippet();
         ctxBox.classList.toggle('wikt-dim', !aiTranslates());
@@ -136,7 +155,7 @@ export function buildTranslateTab(ui) {
         const how = PROVIDER_CARDS[s.provider]?.[0] + (s.provider === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${snippetText()}${cheapOn() ? ', 저렴하게' : ''})` : '');
         runSum.replaceChildren(
             el('div', {}, el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.'),
-            el('small', { class: 'wikt-note', text: [how, s.includeConstant ? '파란불 포함' : '파란불 제외', s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
+            el('small', { class: 'wikt-note', text: [how, state.rosterId ? (aiTranslates() ? '상시 명부 참고' : '명부 번역 제외') : null, s.includeConstant ? '파란불 포함' : '파란불 제외', s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
     }
 
     const tab = el('div', { class: 'wikt-tab' },
@@ -283,6 +302,8 @@ export function buildTranslateTab(ui) {
         const aiCompare = s.verifyCompare && !aiMain;
         const aiBack = s.verifyBack && s.backProvider === 'ai';
         // link context is built from the whole book (not just the selected entries), so relations outside the scope still help
+        const reference = state.rosterId && (aiMain || aiCompare) ? state.data.entries[state.rosterId] : null;
+        const lookup = reference?.constant ? rosterLookup(reference.content) : null;
         let links;
         const makeLink = () => s.aiLinked ? (links ??= makeLinkContext(ui.translationPool())) : null;
         if (total && (aiMain || aiCompare || aiBack)) {
@@ -291,7 +312,7 @@ export function buildTranslateTab(ui) {
             const link = aiMain || aiCompare ? makeLink() : null;
             const cheap = aiMain && cheapOn();
             const sizeOf = (mode) => {
-                const chunks = aiMain || aiCompare ? buildAIChunks(need, link, mode) : [];
+                const chunks = aiMain || aiCompare ? buildAIChunks(need, link, mode, lookup) : [];
                 return { chunks, n: chunks.length, chars: chunks.reduce((a, g) => a + AI_SYSTEM.length + buildAIPrompt(g, langsUsed, link, mode).prompt.length, 0) };
             };
             const first = sizeOf(cheap ? 'keywords' : undefined);
@@ -306,7 +327,9 @@ export function buildTranslateTab(ui) {
             const planned = first.chunks;
             const retryPlan = full?.chunks || [];
             const cut = s.aiContext === 'full' && !s.splitFull ? targets.reduce((sum, e) => sum + Math.max(0, entryText(e).length - Math.max(1000, speed('aiChunkChars') - 2000)), 0) : 0;
+            const matches = new Set(planned.flat().filter(g => g.roster).map(g => g.entry.uid)).size;
             const notice = (aiMain || aiCompare ? msg +
+                (lookup ? `\n명부 참고 #${reference.uid} · ${matches}개 엔트리에 일치하는 구절을 첨부해요. 주변 설명도 포함되니 전송 내용을 확인해 주세요.` : '') +
                 '\n보조 키워드 번역을 꺼도 참고 자료로 보낼 수 있어요.' +
                 (link ? '\n선택하지 않은 엔트리의 제목과 키워드도 포함될 수 있어요.' : '') +
                 (cut ? '\n선택 범위에서 긴 전문의 뒷부분 최대 ' + cut + '자 생략. 고급 설정에서 분할 가능.' : '') +
@@ -330,7 +353,7 @@ export function buildTranslateTab(ui) {
             else if (aiMain && cheapOn()) {
                 // experimental cheap mode: keywords only, then content only for what the AI was unsure about or left empty
                 const link = makeLink();
-                await aiTranslateNeed(need, ui.phase('AI 번역 중 (본문 없이)', total), isCancelled, results, link, 'keywords');
+                await aiTranslateNeed(need, ui.phase('AI 번역 중 (본문 없이)', total), isCancelled, results, link, 'keywords', lookup);
                 const retry = new Map([...need.keys()].map((l) => [l, new Map()]));
                 for (const [l, m] of need) {
                     for (const [t, e] of m) {
@@ -343,11 +366,11 @@ export function buildTranslateTab(ui) {
                     for (const m of retry.values()) for (const t of m.keys()) results.delete(`?\0${t}`);
                     const again = new Map();
                     await ui.gap('ai');
-                    await aiTranslateNeed(retry, ui.phase('헷갈린 키워드만 본문과 다시', nRetry), isCancelled, again, link);
+                    await aiTranslateNeed(retry, ui.phase('헷갈린 키워드만 본문과 다시', nRetry), isCancelled, again, link, undefined, lookup);
                     for (const [id, meta] of again.sent || []) results.sent.set(id, meta);
                     for (const [k, v] of again) if (k.startsWith('?\0') || (Array.isArray(v) && v.length)) results.set(k, v);
                 }
-            } else if (aiMain) await aiTranslateNeed(need, ui.phase('AI 번역 중', total), isCancelled, results, makeLink());
+            } else if (aiMain) await aiTranslateNeed(need, ui.phase('AI 번역 중', total), isCancelled, results, makeLink(), undefined, lookup);
             else await freeTranslateNeed(provider, need, ui.phase('번역 중', total), isCancelled, results);
 
             const hasResult = [...results.values()].some(v => Array.isArray(v) && v.some(x => cleanResult(x)));
@@ -355,7 +378,7 @@ export function buildTranslateTab(ui) {
                 await ui.gap(aiMain ? 'free' : 'ai');
                 other = new Map();
                 if (aiMain) await freeTranslateNeed('google', need, ui.phase('비교용 Google 번역 중', total), isCancelled, other);
-                else await aiTranslateNeed(need, ui.phase('비교용 AI 번역 중', total), isCancelled, other, makeLink());
+                else await aiTranslateNeed(need, ui.phase('비교용 AI 번역 중', total), isCancelled, other, makeLink(), undefined, lookup);
                 for (const [l, words] of need) for (const k of words.keys()) {
                     if (!other.get(l + '\0' + k)?.some(v => cleanResult(v))) job.failed = true;
                 }
