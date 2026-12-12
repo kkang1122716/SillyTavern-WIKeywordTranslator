@@ -136,7 +136,7 @@ export function buildTranslateTab(ui) {
         const how = PROVIDER_CARDS[s.provider]?.[0] + (s.provider === 'ai' ? ` (${AI_CONTEXT_SHORT[s.aiContext]}${snippetText()}${cheapOn() ? ', 저렴하게' : ''})` : '');
         runSum.replaceChildren(
             el('div', {}, el('b', { text: who }), langs.length ? `에 ${langs.join('·')} 키워드를 더해요.` : '. 추가할 언어를 골라 주세요.'),
-            el('small', { class: 'wikt-note', text: [how, s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
+            el('small', { class: 'wikt-note', text: [how, s.includeConstant ? '파란불 포함' : '파란불 제외', s.includeSecondary ? '보조 키워드 포함' : null, s.aliasFromContent ? '본문 속 자·호 찾기' : null, verifyFoldSum.textContent].filter(Boolean).join(' · ') }));
     }
 
     const tab = el('div', { class: 'wikt-tab' },
@@ -144,13 +144,11 @@ export function buildTranslateTab(ui) {
             step(1, '어떤 엔트리를',
                 el('div', { class: 'wikt-label', text: '로어북' }), bookSel,
                 scopeSeg,
-                el('label', { class: 'wikt-check' }, checkSetting('includeConstant', () => ui.refreshSnippet()),
-                    '번역에 파란불 포함 · 키워드가 없으면 제목 사용 (상시 켜짐 상태 유지)'),
                 pickBox,
                 el('label', { class: 'wikt-check' }, secCb, el('span', { text: '보조 키워드(Optional Filter)도 번역' })),
                 el('label', { class: 'wikt-check' }, aliasCb, el('span', {}, el('span', { text: '본문에서 자·호 같은 다른 이름도 찾기 (토큰 0)' }),
                     el('small', { class: 'wikt-note', text: '"자는 하늘(天空)", "호: 나무", "字天空", 이름 옆 괄호 속 한자 같은 표기를 규칙으로 찾아서 결과에 같이 보여줘요.' }))),
-                el('small', { class: 'wikt-note', text: '진단은 파란불을 제외해요. 정규식 키워드는 번역하지 않아요. 로어북과 범위(전체/선택)는 진단 탭에도 똑같이 적용돼요.' })),
+                el('small', { class: 'wikt-note', text: '파란불 포함 여부는 설정 탭에서 바꿔요. 진단은 항상 제외해요. 정규식 키워드는 번역하지 않아요. 로어북과 범위(전체/선택)는 진단 탭에도 똑같이 적용돼요.' })),
             step(2, '어떤 언어를 더할까요',
                 el('div', { class: 'wikt-chips' }, LANGS.map((l, i) => el('label', { class: 'wikt-chipsel' }, langBoxes[i], el('span', { text: l.label }))))),
             step(3, '어떻게 번역할까요',
@@ -176,7 +174,7 @@ export function buildTranslateTab(ui) {
     ui.renderPickList = () => {
         pickList.replaceChildren();
         if (state.scope !== 'pick') return;
-        for (const e of ui.entriesOf(state.data)) {
+        for (const e of ui.translationPool()) {
             if (!matchesFilter(e)) continue;
             const cb = el('input', { type: 'checkbox', checked: state.picked.has(String(e.uid)) });
             cb.addEventListener('change', () => { cb.checked ? state.picked.add(String(e.uid)) : state.picked.delete(String(e.uid)); updatePickCount(); });
@@ -187,14 +185,14 @@ export function buildTranslateTab(ui) {
         updatePickCount();
     };
     function setAllPicked(v) {
-        for (const e of ui.entriesOf(state.data)) {
+        for (const e of ui.translationPool()) {
             if (!matchesFilter(e)) continue;
             v ? state.picked.add(String(e.uid)) : state.picked.delete(String(e.uid));
         }
         ui.renderPickList();
     }
-    const updatePickCount = () => { pickCount.textContent = `${state.picked.size}개 선택`; ui.refreshSnippet(); };
-    const onScope = () => { state.scope = scopePick.checked ? 'pick' : 'all'; pickBox.style.display = state.scope === 'pick' ? '' : 'none'; ui.renderPickList(); ui.refreshSnippet(); };
+    const updatePickCount = () => { pickCount.textContent = `${state.picked.size}개 선택`; updateSummaries(); ui.refreshSnippet(); };
+    const onScope = () => { state.scope = scopePick.checked ? 'pick' : 'all'; pickBox.style.display = state.scope === 'pick' ? '' : 'none'; ui.renderPickList(); updateSummaries(); ui.refreshSnippet(); };
     scopeAll.addEventListener('change', onScope);
     scopePick.addEventListener('change', onScope);
     filterInput.addEventListener('input', ui.renderPickList);
@@ -245,7 +243,7 @@ export function buildTranslateTab(ui) {
         const targets = ui.translateTargets().filter(e => action === 'selected' ? chosen.has(String(e.uid)) :
             action === 'missing' ? pendingIds.has(String(e.uid)) : true);
         if (action === 'selected' && targets.length && !await c.Popup.show.confirm('재번역', '현재 범위에서 체크한 엔트리의 결과와 편집값을 새 결과로 교체할까요?')) return;
-        if (!targets.length) { toastr.info('번역할 엔트리가 없어요. (범위/선택을 확인해 주세요)'); return; }
+        if (!targets.length) { toastr.info('번역 대상이 없어요. 선택 범위와 설정 탭의 파란불 포함 여부를 확인해 주세요.'); return; }
 
         const separate = s.perEntry && (s.provider === 'ai' || s.verifyCompare);
         const idFor = (e, word) => separate ? word + '\0' + e.uid : word;
@@ -286,7 +284,7 @@ export function buildTranslateTab(ui) {
         const aiBack = s.verifyBack && s.backProvider === 'ai';
         // link context is built from the whole book (not just the selected entries), so relations outside the scope still help
         let links;
-        const makeLink = () => s.aiLinked ? (links ??= makeLinkContext(ui.entriesOf(state.data))) : null;
+        const makeLink = () => s.aiLinked ? (links ??= makeLinkContext(ui.translationPool())) : null;
         if (total && (aiMain || aiCompare || aiBack)) {
             const uniq = new Set([...need.values()].flatMap((m) => [...m.keys()]));
             const langsUsed = [...need.keys()].filter((l) => need.get(l).size);

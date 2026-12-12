@@ -63,6 +63,17 @@ export function buildSettingsTab(ui) {
         el('h4', { text: 'AI 연결' }),
         el('div', { class: 'wikt-row' }, profSel),
         profNote,
+        el('h4', { text: '번역 범위' }),
+        el('label', { class: 'checkbox_label' }, checkSetting('includeConstant', () => {
+            if (!s.includeConstant) {
+                for (const id of ui.state.picked) {
+                    if (ui.state.data?.entries?.[id]?.constant) ui.state.picked.delete(id);
+                }
+            }
+            ui.renderPickList();
+            ui.updateVisibility();
+        }), '번역에 파란불(항상 켜짐) 포함'),
+        el('small', { class: 'wikt-note', text: '기본은 꺼짐이에요. 끄면 번역 대상과 AI 연결 참고 목록에서 파란불을 제외해요. 켜면 키워드가 없는 엔트리는 제목을 사용해요. 상시 켜짐 상태는 유지돼요.' }),
         el('h4', { text: 'AI에 보내는 내용' }),
         el('small', { class: 'wikt-note', text: '키워드만 / 본문 일부 / 월드인포 전문 선택은 번역 탭에 있어요. 본문은 AI 연결로만 가고 구글/빙으로는 절대 안 가요.' }),
         el('details', {},

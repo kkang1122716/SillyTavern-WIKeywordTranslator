@@ -41,8 +41,8 @@ export async function openTranslator(presetBook) {
     /** Diagnose targets: entries with primary keywords. */
     ui.targetEntries = () => ui.entriesOf(state.data).filter((e) => inScope(e) && (e.key || []).length);
     /** Translate targets: entries with only secondary keywords or no keywords at all are included too. */
-    ui.translateTargets = () => ui.entriesOf(state.data).filter(e => inScope(e) ||
-        (s.includeConstant && e.constant && (state.scope === 'all' || state.picked.has(String(e.uid)))));
+    ui.translationPool = () => ui.entriesOf(state.data).filter(e => !e.constant || s.includeConstant);
+    ui.translateTargets = () => ui.translationPool().filter(e => state.scope === 'all' || state.picked.has(String(e.uid)));
     ui.profileName = () => {
         const p = getProfiles().find((x) => x.id === s.aiProfile);
         return p ? `프로필 "${p.name}"` : s.aiProfile ? '선택한 프로필 없음 (다시 선택 필요)' : '현재 연결';
