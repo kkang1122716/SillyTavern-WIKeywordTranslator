@@ -63,3 +63,30 @@ writeCacheSoon('demo',{diag:{}});
 writeCacheSoon('demo',{diag:{}});
 assert.ok(await flushCache('demo'));
 assert.equal(saves,1);
+
+const { buildAIPrompt, markInconsistent, freeTranslateNeed } = await import('../src/translate.js');
+s.aiContext = 'keywords';
+const distinct = new Map([['ko', new Map([
+    ['same\u00001', { uid: 1, comment: 'person' }],
+    ['same\u00002', { uid: 2, comment: 'place' }],
+])]]);
+const {prompt} = buildAIPrompt(buildAIChunks(distinct)[0], ['ko']);
+assert.ok(prompt.includes('1. same') && prompt.includes('2. same') && !prompt.includes('\0'));
+ctx.generateRaw = async () => '{"1":{"ko":["인물"]},"2":{"ko":["장소"]}}';
+const out = await aiTranslateNeed(distinct, () => {}, () => false);
+assert.deepEqual(out.get('ko\0same\u00001'),['인물']);
+assert.deepEqual(out.get('ko\0same\u00002'),['장소']);
+globalThis.fetch = async (_, init) => {
+    assert.equal(JSON.parse(init.body).text, 'same');
+    return new Response('동일');
+};
+const shared = await freeTranslateNeed('google', distinct, () => {}, () => false);
+assert.equal(shared.size, 2);
+const proposals = [{adds:{key:[{src:'ab',lang:'ko'},{src:'abc',lang:'ko'}]}}];
+markInconsistent(proposals, new Map([['ko\0ab',['가']],['ko\0abc',['나다']]]), ['ko']);
+assert.ok(proposals[0].adds.key.every(a=>a.mismatch));
+s.autoCache = false;
+const {loadCache} = await import('../src/store.js');
+globalThis.fetch = async () => { throw new Error('unexpected request'); };
+assert.ok(await writeCache('session', {diag:{rows:[]}}));
+assert.deepEqual(await loadCache('session'),{diag:{rows:[]}});

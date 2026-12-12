@@ -124,7 +124,7 @@ export const entryText = (e) => String(e?.content || '').replace(/[ \t]+/g, ' ')
 /** Does the entry have any primary or secondary keyword? */
 export const hasKeywords = (e) => ['key', 'keysecondary'].some((x) => (e[x] || []).some((k) => String(k).trim()));
 export const keyFields = (withSecondary) => (withSecondary ? ['key', 'keysecondary'] : ['key']);
-/** Entry title as a keyword, for entries that have no keywords ("# 여포", "[여포]" → "여포"). */
+/** Entry title as a keyword, for entries that have no keywords ("# 예시", "[예시]" → "예시"). */
 export const titleKeyword = (e) => String(e.comment || '').replace(/^[\s#*\-]+/, '').replace(/^[\[(【「](.*)[\])】」]$/, '$1').trim();
 
 export function countHits(hayLower, needle) {

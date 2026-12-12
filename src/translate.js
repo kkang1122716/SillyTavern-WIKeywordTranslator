@@ -4,6 +4,9 @@ import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
 import { snippetOf } from './snippet.js';
 import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, waitForRequest, speed } from './core.js';
 
+// A local entry suffix distinguishes homonyms. Never include it in a request.
+export const sourceText = id => id.split('\0')[0];
+
 // ---------- free translation (Google / Bing via ST server) ----------
 async function freeTranslateOne(provider, text, lang) {
     const res = await fetch(`/api/translate/${provider}`, {
@@ -69,13 +72,16 @@ export async function freeTranslate(provider, texts, lang, progress, isCancelled
 /** need: Map(lang → Map(text → entry)); fills out: Map(`${lang}\0${text}` → string[]) */
 export async function freeTranslateNeed(provider, need, progress, isCancelled, out = new Map()) {
     for (const [l, m] of need) {
-        const texts = [...m.keys()];
+        const texts = [...new Set([...m.keys()].map(sourceText))];
         if (!texts.length || isCancelled()) continue;
         const part = new Map();
         try {
             await freeTranslate(provider, texts, l, progress, isCancelled, part);
         } finally {
-            for (const [t, v] of part) out.set(`${l}\0${t}`, v);
+            for (const id of m.keys()) {
+                const v = part.get(sourceText(id));
+                if (v) out.set(`${l}\0${id}`, v);
+            }
         }
     }
     return out;
@@ -143,7 +149,7 @@ const plainKeys = (e) => (e.key || []).filter((k) => !isRegexKey(k));
 /**
  * Entry relations for "연결 고려": entry A links to B when one of B's keywords appears in A's title/content.
  * Also builds a compact overview of the whole book and keeps translations decided so far,
- * so later requests stay consistent with earlier ones (화산파 → 华山派 before 청명 "화산파의 제자").
+ * so later requests stay consistent with earlier ones (화산파 → 华山派 before 예시 "화산파의 제자").
  */
 export function makeLinkContext(entries) {
     const s = getSettings();
@@ -216,14 +222,24 @@ export function* eachAdd(rows) {
  * Both sides get flagged, since either could be the wrong one.
  */
 export function markInconsistent(rows, results, langs) {
-    // normalize once: this compares every keyword with every other one
+    // Index by script and prefix, then compare only possible substrings.
     const list = [...new Set([...eachAdd(rows)].map((a) => a.src))]
         .map((x) => ({ x, n: norm(x), sc: scriptOf(x) })).filter((o) => o.n.length >= 2);
     const tr = (src, l) => (results.get(`${l}\0${src}`) || []).map(cleanResult).filter(Boolean);
     const issues = new Map(); // `${src}\0${lang}` → [messages]
     const add = (src, l, msg) => { const k = `${src}\0${l}`; if (!issues.has(k)) issues.set(k, []); issues.get(k).push(msg); };
+    const index = new Map();
+    for (const item of list) {
+        const key = item.sc + item.n.slice(0, 2);
+        if (!index.has(key)) index.set(key, []);
+        index.get(key).push(item);
+    }
     for (const { x: long, n: ln, sc } of list) {
-        for (const { x: short, n: sn, sc: ssc } of list) {
+        const candidates = new Set();
+        for (let i = 0; i < ln.length - 1; i++) {
+            for (const item of index.get(sc + ln.slice(i, i + 2)) || []) candidates.add(item);
+        }
+        for (const { x: short, n: sn, sc: ssc } of candidates) {
             if (short === long || ssc !== sc || sn.length >= ln.length || !ln.includes(sn)) continue;
             for (const l of langs) {
                 const tl = tr(long, l), ts = tr(short, l);
@@ -315,7 +331,7 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
         }
         const content = g.content ?? entryContext(g.entry, mode);
         if (content) lines.push(`Content: ${content}`);
-        for (const t of g.texts) { order.push(t); lines.push(`${order.length}. ${t}`); }
+        for (const t of g.texts) { order.push(t); lines.push(`${order.length}. ${sourceText(t)}`); }
     }
     const linkPart = link ? [
         '',
@@ -330,6 +346,7 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
         (s.aiRules || DEFAULT_RULES).trim(),
         s.aiHint ? `\n세계관 메모: ${s.aiHint}` : '',
         ...linkPart,
+        ...(order.some(t => t.includes('\0')) ? ['같은 표기라도 번호별 엔트리의 인물·지명·개념과 문맥을 따로 판단해. 다른 뜻이면 참고 번역을 재사용하지 마.'] : []),
         '',
         'Return ONLY a JSON object, no commentary. Keys are the numbers of the keywords below; each value maps target language codes to arrays of strings, plus optional "unsure": true, like {"1": {"zh-CN": ["..."]}, "2": {"zh-CN": ["...", "..."], "unsure": true}}.',
         ...lines,

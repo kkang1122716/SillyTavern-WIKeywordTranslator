@@ -55,7 +55,7 @@ export function buildDiagTab(ui) {
         rangeRow,
         el('h4', { text: '점검할 키워드' }),
         el('div', { class: 'wikt-row' }, diagScopeSel, el('label', {}, diagSecCb, ' 보조 키워드도')),
-        el('small', { class: 'wikt-note', text: '빠른 진단: 같은 글자 종류(한자/한글/라틴/가나)의 다른 키워드는 걸렸는데 이 키워드만 안 걸렸으면 삭제 추천. 토큰 0.' }),
+        el('small', { class: 'wikt-note', text: '삭제는 직접 체크한 항목만 적용돼요. 빠른 진단: 같은 글자 종류(한자/한글/라틴/가나)의 다른 키워드는 걸렸는데 이 키워드만 안 걸렸으면 삭제 추천. 토큰 0.' }),
         el('small', { class: 'wikt-note', text: 'AI 정밀 진단: AI가 채팅을 읽고 엔트리가 어떻게 불렸는지 찾아요 → ① 실제로 쓰인 표기를 키워드로 추가(학습) ② 언급은 됐는데 안 걸린 같은 글자 종류의 키워드는 삭제 추천. 채팅 범위만큼 토큰이 들어요.' }),
         el('div', { class: 'wikt-row' }, quickBtn, aiDiagBtn, diagStopBtn, diagUndoBtn),
         diagStatus,
@@ -81,8 +81,8 @@ export function buildDiagTab(ui) {
     };
     ui.clearDiag = clearDiag;
     /** Saves a diagnose/cleanup result as this book's last diag result (or removes it when empty). */
-    async function saveDiagResult(book, cache, d, summary) {
-        if (d?.rows?.length) cache.diag = { time: Date.now(), rows: ui.plainDiag(d).rows, summary };
+    async function saveDiagResult(book, cache, d, summary, origin = ui.origin()) {
+        if (d?.rows?.length) cache.diag = { time: Date.now(), rows: ui.plainDiag(d).rows, summary: summary + ' · ' + origin };
         else delete cache.diag;
         return writeCache(book, cache);
     }
@@ -100,7 +100,7 @@ export function buildDiagTab(ui) {
             for (const k0 of e[f] || []) {
                 const k = String(k0);
                 if (!k.trim() || isRegexKey(k)) continue;
-                if (addedOnly && !(k in mine)) continue;
+                if (addedOnly && !(Object.hasOwn(mine, k))) continue;
                 yield { f, k, mine };
             }
         }
@@ -112,25 +112,30 @@ export function buildDiagTab(ui) {
         if (!msgs.length) return null;
         const text = msgs.map((m) => m.text).join('\n');
         const hay = norm(text);
+        const counts = new Map();
+        const hits = k => {
+            if (!counts.has(k)) counts.set(k, isRegexKey(k) ? regexHit(k, text) : countHits(hay, k));
+            return counts.get(k);
+        };
         const rows = [];
         let recommended = 0;
         for (const e of ui.targetEntries()) {
             const hitScripts = new Map(); // script → hits of primary keywords
             let entryHits = 0;
             for (const k of e.key || []) {
-                const h = isRegexKey(k) ? regexHit(k, text) : countHits(hay, k);
+                const h = hits(k);
                 entryHits += h;
                 if (h && !isRegexKey(k)) hitScripts.set(scriptOf(k), (hitScripts.get(scriptOf(k)) || 0) + h);
             }
             const items = [];
             for (const { f, k, mine } of keywordsToCheck(e, keyFields(s.diagSecondary), s.diagScope === 'added')) {
-                if (countHits(hay, k) > 0) continue;
+                if (hits(k) > 0) continue;
                 const sameScript = hitScripts.get(scriptOf(k)) || 0;
                 if (sameScript) {
                     recommended++;
-                    items.push({ op: 'remove', f, k, checked: true, mine: k in mine, note: `같은 글자 종류의 다른 키워드는 ${sameScript}회 걸렸는데 이건 0회 → 삭제 추천` });
+                    items.push({ op: 'remove', f, k, checked: true, mine: Object.hasOwn(mine, k), note: `같은 글자 종류의 다른 키워드는 ${sameScript}회 걸렸는데 이건 0회 → 삭제 추천` });
                 } else if (!entryHits) {
-                    items.push({ op: 'remove', f, k, checked: false, mine: k in mine, note: '엔트리 자체가 아직 안 나옴 → 보류' });
+                    items.push({ op: 'remove', f, k, checked: false, mine: Object.hasOwn(mine, k), note: '엔트리 자체가 아직 안 나옴 → 보류' });
                 }
             }
             if (items.length) rows.push({ uid: String(e.uid), title: entryTitle(e), info: entryHits ? `이 엔트리는 범위 안에서 ${entryHits}회 걸렸어요` : '이 엔트리는 범위 안에서 안 걸렸어요', items });
@@ -139,12 +144,7 @@ export function buildDiagTab(ui) {
     }
 
     const setBadge = (n) => { ui.tabBtnD.textContent = n ? `진단 (${n})` : '진단'; };
-    async function refreshDiagBadge() {
-        try {
-            const d = state.data ? quickDiagnose() : null;
-            setBadge(d?.recommended);
-        } catch (e) { console.warn('[WIKT] diag badge', e); }
-    }
+    function refreshDiagBadge() { setBadge(0); }
     ui.refreshDiagBadge = refreshDiagBadge;
 
     ui.renderDiag = (d, summary) => {
@@ -164,7 +164,7 @@ export function buildDiagTab(ui) {
             const item = el('div', { class: 'wikt-item' }, el('b', { text: r.title }), r.info ? el('small', { class: 'wikt-src', text: r.info }) : null);
             for (const it of r.items) {
                 // it.checked = recommendation (drives the color); it.picked = the user's current tick
-                const cb = el('input', { type: 'checkbox', checked: it.picked ?? it.checked });
+                const cb = el('input', { type: 'checkbox', checked: it.picked ?? (it.op === 'add' && it.checked) });
                 cb.addEventListener('change', () => { it.picked = cb.checked; ui.persist('diag'); });
                 it.cb = cb;
                 item.append(el('label', { class: 'wikt-diagrow' }, cb, ' ',
@@ -218,6 +218,7 @@ export function buildDiagTab(ui) {
             i => AI_SYSTEM_DIAG + '\n\n' + buildDiagPrompt(entryChunks[i % entryChunks.length], textChunks[Math.floor(i / entryChunks.length)]));
         if (!ok) return;
 
+        const origin = ui.origin() + ' · ' + rangeLabel(msgs);
         const job = ui.beginJob('diag');
         const book = state.book, cache = state.cache;
         const hay = norm(msgs.map((m) => m.text).join('\n'));
@@ -240,7 +241,7 @@ export function buildDiagTab(ui) {
                             const form = cleanResult(x);
                             if (!form || form.length > 40) continue;
                             // anti-hallucination: keep only strings that literally appear in this text
-                            if (!chunkHay.includes(norm(form))) { dropped++; continue; }
+                            if (!chunkHay.includes(norm(form)) || !hay.includes(norm(form))) { dropped++; continue; }
                             const m = forms.get(String(e.uid)) ?? new Map();
                             m.set(form, countHits(hay, form));
                             forms.set(String(e.uid), m);
@@ -279,14 +280,14 @@ export function buildDiagTab(ui) {
             for (const { f, k, mine } of keywordsToCheck(e, keyFields(s.diagSecondary), s.diagScope === 'added')) {
                 if (countHits(hay, k) > 0 || !formScripts.has(scriptOf(k))) continue;
                 const example = formList.find(([x]) => scriptOf(x) === scriptOf(k))?.[0];
-                items.push({ op: 'remove', f, k, checked: true, mine: k in mine, lang: mine[k], note: `채팅에선 "${example}"(으)로 나왔는데 이 키워드는 0회 → 잘못 들어간 키워드일 수 있어요` });
+                items.push({ op: 'remove', f, k, checked: true, mine: Object.hasOwn(mine, k), lang: mine[k], note: `채팅에선 "${example}"(으)로 나왔는데 이 키워드는 0회 → 잘못 들어간 키워드일 수 있어요` });
                 nDel++;
             }
             if (items.length) rows.push({ uid: String(e.uid), title: entryTitle(e), info: `채팅 속 표기: ${formList.map(([x, h]) => `${x}(${h})`).join(', ')}`, items });
         }
         const summary = `${result} · 언급된 엔트리 ${forms.size}개, 추가 후보 ${nAdd}개, 삭제 후보 ${nDel}개` +
             (dropped ? ` (채팅에 실제로 없는 AI 답변 ${dropped}개는 버렸어요)` : '') + (rows.length ? ". 확인 후 '적용'을 눌러주세요." : '.');
-        if (rows.length || !(job.failed || job.cancel)) job.saveFailed = !await saveDiagResult(book, cache, { rows }, summary);
+        if (rows.length || !(job.failed || job.cancel)) job.saveFailed = !await saveDiagResult(book, cache, { rows }, summary, origin);
         ui.renderDiag({ rows }, summary);
         if (job.saveFailed) diagStatus.textContent += ' · 결과 저장 실패';
         ui.endJob(job, diagStatus.textContent);
@@ -304,13 +305,13 @@ export function buildDiagTab(ui) {
             const items = [];
             for (const { f, k, mine } of keywordsToCheck(e, keyFields(true), false)) {
                 let lang = null;
-                if (k in mine) {
+                if (Object.hasOwn(mine, k)) {
                     if (langs.includes(mine[k])) lang = mine[k];
                 } else if (s.cleanScope === 'all' && looksLike(k, realLangs)) {
                     lang = 'guess';
                 }
                 if (!lang) continue;
-                items.push({ op: 'remove', f, k, checked: true, mine: k in mine, lang, note: lang === 'guess' ? '글자 종류로 추정' : `${langLabel(lang)} (기록됨)` });
+                items.push({ op: 'remove', f, k, checked: true, mine: Object.hasOwn(mine, k), lang, note: lang === 'guess' ? '글자 종류로 추정' : `${langLabel(lang)} (기록됨)` });
                 total++;
             }
             if (items.length) rows.push({ uid: String(e.uid), title: entryTitle(e), info: `현재 키워드: ${(e.key || []).join(', ')}`, items });

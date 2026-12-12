@@ -14,6 +14,7 @@ import { buildWikidata } from './wikidata.js';
 export async function openTranslator(presetBook) {
     const c = ctx();
     const s = getSettings();
+    // Older SillyTavern versions expose only the module's live world_names array.
     const books = c.getWorldInfoNames?.() ?? (await import('/scripts/world-info.js')).world_names ?? [];
     if (!books.length) { toastr.info('월드인포(로어북)가 하나도 없어요.'); return; }
 
@@ -40,7 +41,8 @@ export async function openTranslator(presetBook) {
     /** Diagnose targets: entries with primary keywords. */
     ui.targetEntries = () => ui.entriesOf(state.data).filter((e) => inScope(e) && (e.key || []).length);
     /** Translate targets: entries with only secondary keywords or no keywords at all are included too. */
-    ui.translateTargets = () => ui.entriesOf(state.data).filter(inScope);
+    ui.translateTargets = () => ui.entriesOf(state.data).filter(e => inScope(e) ||
+        (s.includeConstant && e.constant && (state.scope === 'all' || state.picked.has(String(e.uid)))));
     ui.profileName = () => {
         const p = getProfiles().find((x) => x.id === s.aiProfile);
         return p ? `프로필 "${p.name}"` : s.aiProfile ? '선택한 프로필 없음 (다시 선택 필요)' : '현재 연결';
@@ -111,13 +113,24 @@ export async function openTranslator(presetBook) {
     };
 
     // --- last results cache (per book, server file) ---
-    ui.plainRows = () => state.rows.map((r) => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null, seen: r.seen || null }));
+    const plainRow = r => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null, seen: r.seen || null });
+    ui.plainRows = () => state.rows.map(plainRow);
     ui.plainDiag = (d) => ({ rows: (d?.rows || []).map((r) => ({ ...r, items: r.items.map(({ cb, ...it }) => it) })) });
+    ui.origin = () => {
+        const live = ctx();
+        return '채팅 ' + (live.chatId || live.getCurrentChatId?.() || '없음') +
+            ' · ' + s.provider + ' / ' + s.langs.join(', ') + ' / ' + s.aiContext +
+            ' · ' + ui.profileName() + ' · ' + (s.aiLinked ? '연결 켬' : '연결 끔') +
+            ' · ' + (s.perEntry ? '엔트리별' : '중복 통합') + ' · ' + (s.includeSecondary ? '보조 포함' : '기본만');
+    };
     ui.stamp = (t) => new Date(t).toLocaleString();
     /** Saves the shown results again after a tick or edit ('translate' or 'diag'). */
-    ui.persist = (kind) => {
-        if (!state.cache[kind]) return;
-        state.cache[kind].rows = kind === 'translate' ? ui.plainRows() : ui.plainDiag(state.diag).rows;
+    ui.persist = (kind, row) => {
+        if (!state.cache[kind] || state.loading) return;
+        const item = state.cache[kind];
+        const i = row ? state.rows.indexOf(row) : -1;
+        if (i >= 0 && item.rows[i]?.uid === row.uid && item.rows.length === state.rows.length) item.rows[i] = plainRow(row);
+        else item.rows = kind === 'translate' ? ui.plainRows() : ui.plainDiag(state.diag).rows;
         writeCacheSoon(state.book, state.cache);
     };
     /** Removes the saved result of one kind ('translate' or 'diag'). */
@@ -166,8 +179,9 @@ export async function openTranslator(presetBook) {
         if (state.book !== book || generation !== state.generation) return; // book switched meanwhile
         state.cache = cache;
         if (cache.translate) {
+            state.missing = cache.translate.missing || [];
             state.rows = reconcileTranslate(cache.translate.rows);
-            if (state.rows.length) {
+            if (state.rows.length || state.missing.length) {
                 ui.renderPreview();
                 ui.status.textContent = `📌 마지막 결과를 불러왔어요 (${ui.stamp(cache.translate.time)}) — 엔트리 ${state.rows.length}개. ${cache.translate.status || ''}`;
             } else delete cache.translate;
@@ -223,6 +237,7 @@ export async function openTranslator(presetBook) {
             if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
             state.data = data;
             rememberOriginals(book, data);
+            state.missing = [];
             state.picked.clear();
             state.rows = [];
             ui.renderPreview();

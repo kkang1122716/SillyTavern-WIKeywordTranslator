@@ -17,11 +17,11 @@ export function buildResults(ui) {
     const filterWarn = el('input', { type: 'radio', name: 'wikt_rfilter', value: 'warn' });
     const filterAllText = el('span', { text: '전체' });
     const filterWarnText = el('span', { text: '확인 필요만' });
-    const applyFilter = () => preview.classList.toggle('wikt-only-warn', filterWarn.checked);
+    const applyFilter = () => ui.renderPreview();
     filterAll.addEventListener('change', applyFilter);
     filterWarn.addEventListener('change', applyFilter);
     function updateResultCounts() {
-        const warn = preview.querySelectorAll('.wikt-item.has-warn').length;
+        const warn = state.rows.filter(hasWarning).length;
         filterAllText.textContent = `전체 ${state.rows.length}`;
         filterWarnText.textContent = `확인 필요 ${warn}`;
     }
@@ -87,8 +87,11 @@ export function buildResults(ui) {
         return box;
     }
 
+    const hasWarning = r => Object.values(r.adds).some(items => items.some(isSuspicious));
     ui.renderPreview = () => {
+        ui.showRetry();
         preview.replaceChildren();
+        for (const row of state.rows) delete row.cb;
         const has = state.rows.length > 0;
         applyBtn.style.display = has ? '' : 'none';
         clearTransBtn.style.display = has ? '' : 'none';
@@ -96,34 +99,45 @@ export function buildResults(ui) {
         if (!has) return;
         const master = el('input', { type: 'checkbox', checked: state.rows.every((r) => r.checked !== false) });
         master.addEventListener('change', () => {
-            for (const r of state.rows) { r.checked = master.checked; r.cb.checked = master.checked; }
+            for (const r of state.rows) { r.checked = master.checked; if (r.cb) r.cb.checked = master.checked; }
             ui.persist('translate');
         });
-        preview.append(el('label', { class: 'wikt-master' }, master, ' 전체 체크'));
-        for (const r of state.rows) {
+        preview.append(el('label', { class: 'wikt-master' }, master, ' 전체 체크 (숨겨진 결과 포함)'));
+        const visible = filterWarn.checked ? state.rows.filter(hasWarning) : state.rows;
+        let rendered = 0;
+        const more = el('button', { type: 'button', class: 'menu_button', onclick: nextPage });
+        function nextPage() {
+            more.remove();
+            for (const row of visible.slice(rendered, rendered + 40)) renderRow(row);
+            rendered += 40;
+            if (visible.length > rendered) {
+                more.textContent = '더 보기 · 남은 엔트리 ' + (visible.length - rendered);
+                preview.append(more);
+            }
+        }
+        nextPage();
+        updateResultCounts();
+        function renderRow(r) {
             const e = state.data.entries[r.uid];
             const cb = el('input', { type: 'checkbox', checked: r.checked !== false });
-            cb.addEventListener('change', () => { r.checked = cb.checked; ui.persist('translate'); });
+            cb.addEventListener('change', () => { r.checked = cb.checked; ui.persist('translate', r); });
             r.cb = cb;
-            r.inputs = {};
             const item = el('div', { class: 'wikt-item' },
                 el('label', { class: 'wikt-itemhead' }, cb, el('b', { text: r.title })),
                 seenBox(e, r),
                 el('small', { class: 'wikt-keys', text: `기존 키워드: ${(e?.key || []).join(', ') || '없음'}` }));
             for (const [f, adds] of Object.entries(r.adds)) {
                 const inp = el('input', { class: 'text_pole', type: 'text', value: r.value?.[f] ?? adds.map((a) => a.t).join(', ') });
-                const remember = () => { (r.value ??= {})[f] = inp.value; ui.persist('translate'); };
+                const remember = () => { (r.value ??= {})[f] = inp.value; ui.persist('translate', r); };
                 inp.addEventListener('input', remember);
-                r.inputs[f] = inp;
                 item.append(el('div', { class: 'wikt-addrow' }, el('small', { text: f === 'key' ? '+ 추가 키워드' : '+ 보조 키워드' }), inp));
                 const checks = renderChecks(adds, inp, remember);
                 if (checks) item.append(checks);
             }
-            if (Object.values(r.adds).flat().some(isSuspicious)) item.classList.add('has-warn');
+            if (hasWarning(r)) item.classList.add('has-warn');
             preview.append(item);
         }
-        updateResultCounts();
-        applyFilter();
+
     };
 
     /** The entry text next to its proposals, with the names we looked for marked, so they're easy to compare. */
@@ -145,17 +159,19 @@ export function buildResults(ui) {
             quote.replaceChildren(...markTerms(full ? text : short, terms));
             if (!full && short.length < text.length) quote.append(' …');
         };
-        show(false);
+
         const more = short.length < text.length
             ? el('span', { class: 'menu_button wikt-swap', text: '전체 보기', onclick: () => { const full = more.textContent === '전체 보기'; show(full); more.textContent = full ? '접기' : '전체 보기'; } })
             : null;
-        return el('details', { class: 'wikt-seen', open: true }, el('summary', { text: label }), quote, more);
+        const details = el('details', { class: 'wikt-seen' }, el('summary', { text: label }), quote, more);
+        details.addEventListener('toggle', () => { if (details.open && !quote.childNodes.length) show(false); });
+        return details;
     }
 
     clearTransBtn.addEventListener('click', async () => {
         if (ui.blocked()) return;
         if (!await ui.dropCache('translate')) return;
-        state.rows = [];
+        state.rows = []; state.missing = [];
         ui.renderPreview();
         ui.status.textContent = '저장된 번역 결과를 지웠어요.';
     });
@@ -164,16 +180,19 @@ export function buildResults(ui) {
         if (ui.blocked() || !state.rows.length) return;
         const ops = [];
         for (const r of state.rows) {
-            if (!r.cb.checked) continue;
-            for (const [f, inp] of Object.entries(r.inputs)) {
+            if (r.checked === false) continue;
+            for (const [f, adds] of Object.entries(r.adds)) {
                 const langByWord = new Map((r.adds[f] || []).map((a) => [a.t, a.lang]));
-                for (const k of splitInput(inp.value)) ops.push({ uid: r.uid, f, op: 'add', k, lang: langByWord.get(k) || detectLang(k) });
+                for (const k of splitInput(r.value?.[f] ?? adds.map(a => a.t).join(', '))) ops.push({ uid: r.uid, f, op: 'add', k, lang: langByWord.get(k) || detectLang(k) });
             }
         }
+        const hidden = state.rows.filter(row => row.checked !== false && !preview.contains(row.cb || null)).length;
+        if (hidden && !await ui.c.Popup.show.confirm('화면 밖 결과 포함', '현재 표시되지 않은 체크 항목 ' + hidden + '개 엔트리도 적용할까요?')) return;
         await ui.applyChanges(ops, '추가할 키워드가 없어요.', '저장 실패', (res) => {
             if (!ui.toastAdded(res)) return;
-            state.rows = [];
-            ui.dropCache('translate');
+            state.rows = state.rows.filter(row => row.checked === false);
+            if (state.rows.length || state.missing?.length) ui.persist('translate');
+            else ui.dropCache('translate');
             ui.renderPreview();
             ui.renderPickList();
             ui.status.textContent = '적용 완료! 잘못됐으면 "마지막 작업 되돌리기"를 눌러주세요. (창을 닫거나 새로고침해도 돼요)';

@@ -3,6 +3,7 @@ import { DEFAULT_RULES, MAX_UNDO, SPEED_DEFAULTS, SPEED_LIMITS } from '../consta
 import { el, save } from '../core.js';
 import { getProfiles } from '../translate.js';
 import { checkSetting, numField } from './controls.js';
+import { clearAllResults, flushCache } from '../store.js';
 import { syncWIButton } from './wi-button.js';
 
 export function buildSettingsTab(ui) {
@@ -40,6 +41,24 @@ export function buildSettingsTab(ui) {
         toastr.info('추천값으로 되돌렸어요.');
     };
 
+    const auto = el('input', { type: 'checkbox', checked: s.autoCache });
+    auto.addEventListener('change', async () => {
+        const next = auto.checked;
+        auto.checked = s.autoCache;
+        if (ui.blocked() || !await flushCache(ui.state.book)) return;
+        auto.checked = s.autoCache = next;
+        save();
+        await ui.loadBook();
+    });
+    function clearButton(title, detail, action) {
+        return el('button', { type: 'button', class: 'menu_button', text: title, onclick: async () => {
+            if (ui.blocked() || !await ui.c.Popup.show.confirm(title, detail + ' 로어북의 키워드는 유지돼요. 실행할까요?')) return;
+            ui.setBusy(true);
+            try { await action(); save(); }
+            catch (e) { ui.reportError(e, '초기화 실패'); }
+            finally { ui.setBusy(false); }
+        } });
+    }
     const tab = el('div', { class: 'wikt-tab', style: 'display:none' },
         el('h4', { text: 'AI 연결' }),
         el('div', { class: 'wikt-row' }, profSel),
@@ -55,12 +74,29 @@ export function buildSettingsTab(ui) {
         el('h4', { text: '속도 · 묶음 (과부하/차단 방지)' }),
         ...speedRows,
         el('div', { class: 'wikt-row' }, el('div', { class: 'menu_button', text: '속도 설정 추천값으로 복원', onclick: restoreSpeed })),
-        el('small', { class: 'wikt-note', text: '실패하면 잠깐(3초 이상) 쉬고 한 번만 다시 시도해요. 그래도 안 되면 거기서 멈추고, 그때까지 된 것만 보여줘요.' }),
+        el('small', { class: 'wikt-note', text: '무료 번역은 실패하면 잠깐(3초 이상) 쉬고 한 번만 다시 시도해요. 그래도 안 되면 거기서 멈추고, 그때까지 된 것만 보여줘요.' }),
         el('details', {},
             el('summary', { text: '고급 설정' }),
             el('label', { class: 'checkbox_label' }, checkSetting('allowOriginalUndo'), '되돌리기로 원본 키워드 삭제 허용 (권장하지 않음)'),
             el('small', { class: 'wikt-note', text: '첫 로딩 시 기록한 기본·보조 키워드를 보호해요. 직접 삭제는 가능해요. 업데이트 전 기록은 처음 확인한 현재 상태를 기준으로 삼아요.' }),
             el('label', { class: 'checkbox_label' }, checkSetting('splitFull'), '긴 전문을 나눠 전송 (AI 요청·비용 증가 가능)')),
+        el('h4', { text: '저장 기록' }),
+        el('label', { class: 'checkbox_label' }, auto, '마지막 결과 서버 자동 저장'),
+        el('small', { class: 'wikt-note', text: '결과에 채팅 이름·호칭, 등장 횟수와 설정 요약이 포함돼요. 끄면 새 결과는 현재 페이지 메모리에만 남아요. 전환하면 목록을 다시 불러오며 기존 서버 파일은 따로 삭제해야 해요.' }),
+        el('div', { class: 'wikt-row' },
+            clearButton('전체 결과 삭제', '현재 로어북과 저장 기록에서 찾은 번역·진단 결과를 삭제해요. 복구할 수 없어요.', async () => {
+                const failed = await clearAllResults(ui.books);
+                await ui.loadBook();
+                if (failed) toastr.warning('확인 또는 삭제 실패 ' + failed + '건');
+                else toastr.success('확인한 결과 파일을 정리했어요.');
+            }),
+            clearButton('되돌리기 기록 초기화', '앞으로 이전 작업을 되돌릴 수 없어요.', () => { s.undoLog = []; toastr.success('되돌리기 기록 삭제'); }),
+            clearButton('추가 기록 초기화', '이전 키워드의 출처와 언어를 잊어요. 기존 삭제 추천도 다시 검토해 주세요.', () => {
+                s.addedReg = {};
+                for (const rec of s.undoLog) delete rec.ownership;
+                ui.clearDiag(); ui.refreshDiagBadge();
+                toastr.success('추가 기록 삭제');
+            })),
         el('h4', { text: '기타' }),
         el('label', { class: 'checkbox_label' }, checkSetting('wiButton', syncWIButton), el('span', { text: '월드인포 편집창에 번역 버튼 표시' })),
         el('small', { class: 'wikt-note', text: `되돌리기 기록(최근 ${MAX_UNDO}개)과 "확장이 추가한 키워드" 기록은 실리태번 설정에 저장돼서, 새로고침·다른 기기에서도 유지돼요.` }),

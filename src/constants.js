@@ -15,7 +15,7 @@ export const langEn = (code) => LANGS.find((l) => l.code === code)?.en ?? code;
 
 export const DEFAULT_RULES = [
     '아래는 롤플레이 로어북(월드인포)의 트리거 키워드야. 롤플레이 본문에 실제로 등장할 표기로 번역해.',
-    '- 한국어 키워드는 소리만 적혀 있어서 한자가 여러 개일 수 있어(예: 청명 → 清明/晴明/青冥). 같은 엔트리의 제목·다른 키워드·내용을 근거로 가장 맞는 뜻을 골라.',
+    '- 한국어 키워드는 소리만 적혀 있어서 한자가 여러 개일 수 있어(예: 기사 → 記事/騎士/技師). 같은 엔트리의 제목·다른 키워드·내용을 근거로 가장 맞는 뜻을 골라.',
     '- 인물·문파·지명·무공·물건 같은 고유명사는 소리만 옮기지 말고, 그 작품/장르에서 쓰는 정식 표기로 써. 유명 작품의 고유명사면 원작 표기를 따라.',
     '- 일반 명사는 그 언어 원어민이 본문에서 실제로 쓰는 단어로 써.',
     '- 가장 좋은 표기 하나만 주고, 흔히 쓰이는 다른 표기가 있을 때만 하나 더 줘.',
@@ -103,6 +103,7 @@ export const defaultSettings = Object.freeze({
     wiButton: true,
     uiTheme: 'auto',    // 'auto' (follow SillyTavern theme) | 'light' | 'dark'
     // server-side data
+    autoCache: true, cacheBooks: [], includeConstant: false, perEntry: false,
     originals: {}, allowOriginalUndo: false, splitFull: false,
     undoLog: [],        // [{time, book, added:{uid:{f:[w]}}, removed:{uid:{f:[w]}}}]
     addedReg: {},       // {book: {"uid:f": {word: lang}}}

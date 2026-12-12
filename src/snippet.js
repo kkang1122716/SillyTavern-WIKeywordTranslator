@@ -32,7 +32,7 @@ export function snippetConfig(s = getSettings()) {
 
 /**
  * Where the part to send sits in `text`: chars → `chars` characters from `start`;
- * sections → each chosen heading with its body (and the headings above it, so "# 클로드" stays with "## BASIC").
+ * sections → each chosen heading with its body (and the headings above it, so "# 예시갑" stays with "## BASIC").
  * An entry without any chosen heading gets the character range instead.
  * Returns { ranges: [[from, to]], fallback }.
  */

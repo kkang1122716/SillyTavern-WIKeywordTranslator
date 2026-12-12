@@ -98,19 +98,31 @@ function toBase64Utf8(text) {
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(bin);
 }
-export async function loadCache(book) {
+const session = new Map();
+export async function loadCache(book, server = false) {
+    if (!server && !getSettings().autoCache) return session.get(book) || {};
     try {
         const res = await fetch(`/user/files/${cacheFile(book)}`, { cache: 'no-store' });
-        if (!res.ok) return {};
+        if (res.status === 404) return {};
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         return data && data.book === book ? data : {};
-    } catch { return {}; }
+    } catch (e) {
+        if (server) throw e;
+        toastr.warning('이전 결과를 불러오지 못했어요. ' + e.message);
+        return {};
+    }
 }
 /** Saves the book's last results, or deletes the file when there are none. */
 const pending = new Map(), writing = new Map();
-export function writeCache(book, cache) {
+export function writeCache(book, cache, forceDelete = false) {
     clearTimeout(pending.get(book)?.timer);
     pending.delete(book);
+    if (!forceDelete && !getSettings().autoCache) {
+        session.set(book, cache);
+        return Promise.resolve(true);
+    }
+    session.delete(book);
     const task = (writing.get(book) || Promise.resolve()).then(async () => {
         try {
             const remove = !cache.translate && !cache.diag;
@@ -121,8 +133,12 @@ export function writeCache(book, cache) {
                 method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body),
             });
             if (!res.ok && !(remove && res.status === 404)) throw new Error('HTTP ' + res.status);
+            const books = getSettings().cacheBooks;
+            if (!remove && !books.includes(book)) { books.push(book); save(); }
+            if (remove && books.includes(book)) { books.splice(books.indexOf(book), 1); save(); }
             return true;
         } catch (e) {
+            if (!forceDelete && !pending.has(book)) pending.set(book, { cache });
             toastr.warning('결과 저장 또는 삭제 실패 · 창을 닫기 전에 다시 시도해 주세요. ' + e.message, book);
             return false;
         }
@@ -138,6 +154,24 @@ export function writeCacheSoon(book, cache) {
 export async function flushCache(book) {
     const p = pending.get(book);
     return await (p ? writeCache(book, p.cache) : writing.get(book)) ?? true;
+}
+
+export async function clearAllResults(books) {
+    const s = getSettings();
+    const names = new Set([...s.cacheBooks, ...books, ...session.keys(), ...pending.keys(), ...writing.keys()]);
+    let failed = 0;
+    for (const name of names) {
+        clearTimeout(pending.get(name)?.timer);
+        pending.delete(name);
+        session.delete(name);
+        await writing.get(name);
+        pending.delete(name);
+        try {
+            const file = await loadCache(name, true);
+            if (file.book === name && !await writeCache(name, {}, true)) failed++;
+        } catch { failed++; }
+    }
+    return failed;
 }
 
 // ---------- background job (one at a time, keeps running after the popup closes) ----------
