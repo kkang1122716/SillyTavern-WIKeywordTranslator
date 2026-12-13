@@ -3,6 +3,7 @@ import { AI_CONTEXTS, AI_CONTEXT_SHORT, AI_SYSTEM, LANGS, PROVIDER_CARDS, langLa
 import { RE_HAN, RE_LETTER, alreadyInLang, chatMessages, cleanResult, countHits, detectLang, el, entryText, entryTitle, speed, hasKeywords, isRegexKey, keyFields, norm, save, titleKeyword } from '../core.js';
 import { extractAliases } from '../names.js';
 import { snippetConfig, snippetLabel } from '../snippet.js';
+import { chooseEmptyEntries, hasBody } from './empty-content.js';
 import { buildTypes } from './types.js';
 import { buildSnippetPicker } from './snippet-picker.js';
 import { flushCache, writeCache } from '../store.js';
@@ -326,10 +327,17 @@ export function buildTranslateTab(ui) {
         const typed = types.enabled();
         const scope = ui.translateTargets().filter(e => action === 'selected' ? chosen.has(String(e.uid)) :
             action === 'missing' ? pendingIds.has(String(e.uid)) : true);
-        const targets = typed ? scope.filter(types.allowed).map(types.decorate) : scope;
-        const typeSummary = typed ? '종류별 번역 · ' + types.summarize(scope) : '';
+        const eligible = typed ? scope.filter(types.allowed) : scope;
+        if (!eligible.length) { toastr.info('번역 대상이 없어요. 선택 범위, 종류별 제외와 파란불 설정을 확인해 주세요.'); return; }
+        const empty = eligible.filter(e => !hasBody(e));
+        const included = await chooseEmptyEntries(c, empty);
+        if (!included) return;
+        const allowedBody = e => hasBody(e) || included.has(String(e.uid));
+        const filtered = empty.length ? eligible.filter(allowedBody) : eligible;
+        if (!filtered.length) { toastr.info('본문 없는 항목을 제외해 보낼 대상이 없어요.'); return; }
+        const targets = typed ? filtered.map(types.decorate) : filtered;
+        const typeSummary = typed ? '종류별 번역 · ' + types.summarize(scope.filter(allowedBody)) : '';
         if (action === 'selected' && targets.length && !await c.Popup.show.confirm('재번역', '현재 범위에서 체크한 엔트리의 결과와 편집값을 새 결과로 교체할까요?')) return;
-        if (!targets.length) { toastr.info('번역 대상이 없어요. 선택 범위, 종류별 제외와 파란불 설정을 확인해 주세요.'); return; }
 
         const separate = typed || s.perEntry && (s.provider === 'ai' || s.verifyCompare);
         const idFor = (e, word) => separate ? word + '\0' + e.uid : word;
@@ -389,7 +397,7 @@ export function buildTranslateTab(ui) {
         const reference = state.rosterId && (aiMain || aiCompare) ? state.data.entries[state.rosterId] : null;
         const lookup = reference?.constant ? rosterLookup(reference.content) : null;
         let links;
-        const makeLink = () => s.aiLinked ? (links ??= makeLinkContext(ui.translationPool().filter(types.allowed))) : null;
+        const makeLink = () => s.aiLinked ? (links ??= makeLinkContext(ui.translationPool().filter(e => allowedBody(e) && types.allowed(e)))) : null;
         if (total && (aiMain || aiCompare || aiBack)) {
             const uniq = new Set([...need.values()].flatMap((m) => [...m.keys()]));
             const langsUsed = [...need.keys()].filter((l) => need.get(l).size);
