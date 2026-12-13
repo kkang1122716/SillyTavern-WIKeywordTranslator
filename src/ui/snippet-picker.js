@@ -167,7 +167,7 @@ export function buildSnippetPicker(ui, after) {
 
     /** Re-reads the chosen entries (after the book, scope or picks change). */
     function refresh() {
-        targets = ui.state.data ? ui.translateTargets().filter((e) => entryText(e)) : [];
+        targets = ui.state.data ? ui.translationScope().filter((e) => entryText(e)) : [];
         const keep = ui.state.snippetSample;
         sampleSel.replaceChildren(...targets.slice(0, 500).map((e) => el('option', { value: String(e.uid), text: entryTitle(e).slice(0, 60) })));
         if (keep && targets.some((e) => String(e.uid) === keep)) sampleSel.value = keep;

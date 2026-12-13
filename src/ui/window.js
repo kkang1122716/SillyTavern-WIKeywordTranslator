@@ -117,12 +117,12 @@ export async function mountTranslator(presetBook, root, lifecycle) {
     const plainRow = r => ({ uid: r.uid, title: r.title, adds: r.adds, checked: r.checked !== false, value: r.value || null, seen: r.seen || null });
     ui.plainRows = () => state.rows.map(plainRow);
     ui.plainDiag = (d) => ({ rows: (d?.rows || []).map((r) => ({ ...r, items: r.items.map(({ cb, ...it }) => it) })) });
-    ui.origin = () => {
+    ui.origin = (forceSeparate = false) => {
         const live = ctx();
         return '채팅 ' + (live.chatId || live.getCurrentChatId?.() || '없음') +
             ' · ' + s.provider + ' / ' + s.langs.join(', ') + ' / ' + s.aiContext +
             ' · ' + ui.profileName() + ' · ' + (s.aiLinked ? '연결 켬' : '연결 끔') +
-            ' · ' + (s.perEntry ? '엔트리별' : '중복 통합') + ' · ' + (s.includeSecondary ? '보조 포함' : '기본만');
+            ' · ' + (forceSeparate || s.perEntry ? '엔트리별' : '중복 통합') + ' · ' + (s.includeSecondary ? '보조 포함' : '기본만');
     };
     ui.stamp = (t) => new Date(t).toLocaleString();
     /** Saves the shown results again after a tick or edit ('translate' or 'diag'). */
@@ -247,6 +247,8 @@ export async function mountTranslator(presetBook, root, lifecycle) {
             state.missing = [];
             state.picked.clear();
             ui.resetRoster();
+            ui.resetTypes();
+            ui.updateVisibility();
             state.rows = [];
             ui.renderPreview();
             ui.status.textContent = '';

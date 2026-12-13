@@ -4,6 +4,8 @@ import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
 import { snippetOf } from './snippet.js';
 import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, waitForRequest, speed } from './core.js';
 
+export const ENTRY_RULE = Symbol('translation rule');
+
 // A local entry suffix distinguishes homonyms. Never include it in a request.
 export const sourceText = id => id.split('\0')[0];
 
@@ -320,7 +322,7 @@ export function buildAIChunks(need, link = null, mode = undefined, lookup = null
     if (link) ordered.sort(byIndeg(link, (g) => g.entry.uid));
     const budget = link ? Math.max(2000, maxChars - link.overview.length) : maxChars;
     for (const g of ordered) {
-        const ctxSize = entryContext(g.entry, mode).length + 200 + (link ? 120 * Math.min(8, link.links.get(String(g.entry.uid))?.size || 0) : 0);
+        const ctxSize = entryContext(g.entry, mode).length + (g.entry[ENTRY_RULE]?.length || 0) + 200 + (link ? 120 * Math.min(8, link.links.get(String(g.entry.uid))?.size || 0) : 0);
         // keep an entry's keywords together, but never let one huge entry blow past the limit
         for (let i = 0; i < g.texts.length; i += limit) {
             const piece = { entry: g.entry, texts: g.texts.slice(i, i + limit) };
@@ -357,6 +359,7 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
     const order = [];
     for (const g of groups) {
         lines.push('', `[Entry] ${entryTitle(g.entry).slice(0, 60)}`);
+        if (g.entry[ENTRY_RULE]) lines.push('이 엔트리의 번역 지침 — ' + g.entry[ENTRY_RULE]);
         const others = (g.entry.key || []).concat(g.entry.keysecondary || []).filter((k) => !isRegexKey(k));
         if (others.length > 1) lines.push(`All keywords of this entry: ${others.join(', ')}`);
         if (link) {
