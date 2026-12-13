@@ -15,8 +15,7 @@
 //   src/ui/*          the translator window and its tabs
 
 import { ctx, el, getSettings } from './src/core.js';
-import { currentEditorBook, syncWIButton } from './src/ui/wi-button.js';
-import { openTranslator } from './src/ui/window.js';
+import { currentEditorBook, syncWIButton, openTranslator } from './src/ui/wi-button.js';
 
 function addSettingsPanel() {
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');

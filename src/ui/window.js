@@ -2,7 +2,7 @@
 // Each tab is built in its own file and talks to the others through the `ui` object.
 import { UI_THEMES } from '../constants.js';
 import { ctx, el, getSettings, norm, save, waitForRequest, speed, splitInput } from '../core.js';
-import { applyOps, flushCache, rememberOriginals, currentJob, jobRunning, loadCache, startJob, undoLast, writeCache, writeCacheSoon } from '../store.js';
+import { applyOps, flushCache, loadProtectedBook, currentJob, jobRunning, loadCache, startJob, undoLast, writeCache, writeCacheSoon } from '../store.js';
 import { getProfiles } from '../translate.js';
 import { radios } from './controls.js';
 import { buildDiagTab } from './diagnose-tab.js';
@@ -11,12 +11,13 @@ import { buildSettingsTab } from './settings-tab.js';
 import { buildTranslateTab } from './translate-tab.js';
 import { buildWikidata } from './wikidata.js';
 
-export async function openTranslator(presetBook) {
+export async function mountTranslator(presetBook, root, lifecycle) {
     const c = ctx();
     const s = getSettings();
     // Older SillyTavern versions expose only the module's live world_names array.
     const books = c.getWorldInfoNames?.() ?? (await import('/scripts/world-info.js')).world_names ?? [];
-    if (!books.length) { toastr.info('월드인포(로어북)가 하나도 없어요.'); return; }
+    if (lifecycle.closed) return;
+    if (!books.length) { root.textContent = '월드인포(로어북)가 하나도 없어요.'; return; }
 
     const state = { book: books.includes(presetBook) ? presetBook : books[0], data: null, scope: 'all', picked: new Set(), rows: [], busy: false, job: null, cache: {} };
     /** Shared by all tabs. Each build* call below adds its elements and functions to it. */
@@ -172,11 +173,11 @@ export async function openTranslator(presetBook) {
         return out;
     }
 
-    ui.restoreFromCache = async () => {
+    ui.restoreFromCache = async (prefetched) => {
         const book = state.book;
         const generation = state.generation;
-        const cache = await loadCache(book);
-        if (state.book !== book || generation !== state.generation) return; // book switched meanwhile
+        const cache = prefetched ?? await loadCache(book);
+        if (state.closed || state.book !== book || generation !== state.generation) return; // book switched meanwhile
         state.cache = cache;
         if (cache.translate) {
             state.missing = cache.translate.missing || [];
@@ -232,13 +233,17 @@ export async function openTranslator(presetBook) {
         state.data = null;
         state.rosterId = null;
         state.cache = {};
+        const valid = () => !state.closed && generation === state.generation;
+        loading.hidden = false;
+        loading.textContent = '로어북과 저장 기록을 불러오는 중…';
+        for (const tab of Object.values(tabs)) tab.inert = true;
         try {
-            const data = await c.loadWorldInfo(book);
-            if (generation !== state.generation) return;
-            if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
+            const [data, cache] = await Promise.all([
+                loadProtectedBook(book, () => c.loadWorldInfo(book), valid),
+                loadCache(book),
+            ]);
+            if (!valid()) return;
             state.data = data;
-            await rememberOriginals(book, data);
-            if (generation !== state.generation) return;
             state.missing = [];
             state.picked.clear();
             ui.resetRoster();
@@ -249,19 +254,24 @@ export async function openTranslator(presetBook) {
             ui.clearDiag();
             ui.clearWD();
             ui.refreshDiagBadge();
-            await ui.restoreFromCache();
-            if (generation !== state.generation) return;
+            await ui.restoreFromCache(cache);
+            if (!valid()) return;
+            loading.hidden = true;
             ui.refreshSnippet?.();
             if (jobRunning() && currentJob.book === state.book) attachToJob(currentJob);
         } catch (e) {
-            if (generation === state.generation) {
+            if (valid()) {
+                loading.replaceChildren('기록을 불러오지 못했어요. ', el('button', { type: 'button', class: 'menu_button', text: '다시 시도', onclick: () => ui.loadBook() }));
                 state.data = null;
                 state.rows = [];
                 ui.renderPreview(); ui.clearDiag(); ui.clearWD();
                 ui.reportError(e, '로딩 실패');
             }
         } finally {
-            if (generation === state.generation) state.loading = false;
+            if (valid()) {
+                state.loading = false;
+                for (const tab of Object.values(tabs)) tab.inert = false;
+            }
         }
     };
 
@@ -294,39 +304,35 @@ export async function openTranslator(presetBook) {
             n.dataset.wiktTheme = theme;
         }
     }
-    const root = el('div', { class: 'wikt-root' },
+    const loading = el('p', { role: 'status', class: 'wikt-loading' });
+    root.replaceChildren(
         el('div', { class: 'wikt-head' },
             el('h3', { text: '월드인포 키워드 번역' }),
             el('div', { class: 'wikt-seg wikt-seg-sm', role: 'radiogroup', 'aria-label': '화면 테마' }, themeRadios)),
         el('div', { class: 'wikt-tabs' }, tabBtns.t, tabBtns.d, tabBtns.s),
+        loading,
         tabs.t,
         tabs.d,
         tabs.s,
     );
 
-    await ui.loadBook();
+    lifecycle.onClosing = async () => {
+        if (!await flushCache(state.book) && !await c.Popup.show.confirm('저장 실패', '저장되지 않은 결과가 있어요. 그래도 닫을까요?')) return false;
+        const job = state.job;
+        if (!job || job.done) return true;
+        const what = job.kind === 'translate' ? '번역' : 'AI 진단';
+        const answer = await c.callGenericPopup(
+            `${what}이 아직 진행 중이에요. (${job.text || '준비 중'})<br><br>백그라운드에서 계속하면 창을 닫아도 진행되고, 끝나면 알림이 떠요. 다시 열면 결과가 그대로 있어요.`,
+            c.POPUP_TYPE.TEXT, '', { okButton: '백그라운드에서 계속', cancelButton: '취소', customButtons: ['중지하고 닫기'] });
+        if (answer === c.POPUP_RESULT.AFFIRMATIVE) { job.popupOpen = false; return true; }
+        if (answer === 2) { job.cancel = true; job.controller.abort(); job.popupOpen = false; return true; }
+        return false;
+    };
+    lifecycle.onClose = () => {
+        state.closed = true;
+        if (state.job && !state.job.done) state.job.popupOpen = false;
+    };
     ui.updateVisibility();
     applyTheme();
-    requestAnimationFrame(applyTheme); // the popup frame exists once the popup is shown
-    setTimeout(applyTheme, 50);
-    await c.callGenericPopup(root, c.POPUP_TYPE.TEXT, '', {
-        wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, okButton: '닫기',
-        // Closing while a job runs: ask whether to keep it going in the background or stop it.
-        onClosing: async () => {
-            if (!await flushCache(state.book) && !await c.Popup.show.confirm('저장 실패', '저장되지 않은 결과가 있어요. 그래도 닫을까요?')) return false;
-            const job = state.job;
-            if (!job || job.done) return true;
-            const what = job.kind === 'translate' ? '번역' : 'AI 진단';
-            const answer = await c.callGenericPopup(
-                `${what}이 아직 진행 중이에요. (${job.text || '준비 중'})<br><br>백그라운드에서 계속하면 창을 닫아도 진행되고, 끝나면 알림이 떠요. 다시 열면 결과가 그대로 있어요.`,
-                c.POPUP_TYPE.TEXT, '', { okButton: '백그라운드에서 계속', cancelButton: '취소', customButtons: ['중지하고 닫기'] });
-            if (answer === c.POPUP_RESULT.AFFIRMATIVE) { job.popupOpen = false; return true; }
-            if (answer === 2) { job.cancel = true; job.controller.abort(); job.popupOpen = false; return true; }
-            return false;
-        },
-        onClose: () => {
-            state.closed = true;
-            if (state.job && !state.job.done) state.job.popupOpen = false;
-        },
-    });
+    await ui.loadBook();
 }

@@ -88,7 +88,24 @@ async function migrateHistory() {
 
 async function prepare(book, data) {
     await migrateHistory();
-    const file = await readHistory(book);
+    return ensureOriginals(book, data, await readHistory(book));
+}
+
+// Read independent resources together, but serialize history changes with apply/undo.
+export function loadProtectedBook(book, load, valid) {
+    return serialize(async () => {
+        if (!valid()) return;
+        const [data, file] = await Promise.all([load(), migrateHistory().then(() => readHistory(book))]);
+        if (!valid()) return;
+        if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
+        const record = await ensureOriginals(book, data, file);
+        if (!valid()) return;
+        active = record;
+        return data;
+    });
+}
+
+async function ensureOriginals(book, data, file) {
     const record = file || { version: 2, book, originals: {}, registry: {} };
     let changed = !file;
     for (const e of Object.values(data.entries)) {

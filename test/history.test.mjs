@@ -60,3 +60,17 @@ const name = [...docs.keys()].find(n=>JSON.parse(docs.get(n)).book === 'b');
 docs.set(name, 'invalid');
 await assert.rejects(rememberOriginals('b',books.b));
 assert.equal(docs.get(name), 'invalid');
+
+// A window closed during the read must not create a new protection file.
+const { loadProtectedBook } = await import('../src/store.js');
+let open = true;
+const count = docs.size;
+const stale = await loadProtectedBook('closed', async () => {
+    open = false;
+    return books.a;
+}, () => open);
+assert.equal(stale, undefined);
+assert.equal(docs.size, count);
+const loaded = await loadProtectedBook('fresh', async () => books.a, () => true);
+assert.equal(loaded, books.a);
+assert.equal(docs.size, count + 1);

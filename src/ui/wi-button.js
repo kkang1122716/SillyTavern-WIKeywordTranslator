@@ -1,6 +1,43 @@
 // Ways to open the translator from SillyTavern: the World Info editor button.
-import { el, getSettings } from '../core.js';
-import { openTranslator } from './window.js';
+import { ctx, el, getSettings } from '../core.js';
+// All entry points share one popup. Show feedback before downloading the editor.
+let opening = false;
+export async function openTranslator(presetBook) {
+    if (opening) return;
+    opening = true;
+    const c = ctx();
+    const host = el('div', { class: 'wikt-root' });
+    const lifecycle = { closed: false };
+    const close = () => {
+        if (lifecycle.closed) return;
+        lifecycle.closed = true;
+        lifecycle.onClose?.();
+    };
+    async function mount() {
+        host.replaceChildren(el('p', { role: 'status', text: '키워드 번역기를 여는 중…' }));
+        try {
+            const { mountTranslator } = await import('./window.js');
+            if (!lifecycle.closed) await mountTranslator(presetBook, host, lifecycle);
+        } catch (error) {
+            console.error('[WIKT] open', error);
+            if (!lifecycle.closed) host.replaceChildren(el('p', { role: 'alert', text: '번역기를 열지 못했어요. 페이지를 새로고침한 후 다시 시도해 주세요.' }));
+        }
+    }
+    try {
+        void mount();
+        await c.callGenericPopup(host, c.POPUP_TYPE.TEXT, '', {
+            wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, okButton: '닫기',
+            onClosing: () => lifecycle.onClosing?.() ?? true,
+            onClose: close,
+        });
+    } catch (error) {
+        console.error('[WIKT] popup', error);
+        toastr.error('번역기 창을 열지 못했어요.');
+    } finally {
+        close();
+        opening = false;
+    }
+}
 
 /** The book open in the World Info editor, if any. */
 export function currentEditorBook() {
