@@ -9,7 +9,7 @@ import { syncWIButton } from './wi-button.js';
 export function buildSettingsTab(ui) {
     const { s } = ui;
 
-    const profSel = el('select', { class: 'text_pole' });
+    const profSel = el('select', { 'aria-label': 'AI 연결', class: 'text_pole' });
     const profNote = el('small', { class: 'wikt-note', text: '저장된 연결 프로필이 없어서 현재 연결만 쓸 수 있어요. (API 연결 화면의 Connection Profile에서 저장 가능)' });
     ui.fillProfiles = () => {
         const profiles = getProfiles();
@@ -26,14 +26,14 @@ export function buildSettingsTab(ui) {
 
     // speed and batch sizes: [key, label, step, extra help after the recommended value]
     const speedRows = [
-        ['freeBatch', '무료 번역: 한 번에 보내는 키워드 수', 1, ''],
-        ['freeDelay', '무료 번역: 요청 사이 대기 (ms)', 100, ' · 1000ms = 1초'],
-        ['aiBatch', 'AI: 한 번에 보내는 키워드 수', 1, ' · 크면 요청 수↓ 대신 응답이 잘리거나 형식이 깨질 수 있어요'],
-        ['aiDelay', 'AI: 요청 사이 대기 (ms)', 100, ''],
-        ['aiChunkChars', 'AI 번역: 요청 크기 목표(글자 수)', 1000, ' · 긴 전문은 기본적으로 뒷부분 생략, 고급 설정에서 분할 가능'],
-        ['diagChunkChars', 'AI 진단: 한 번에 보내는 채팅 글자 수', 500, ' · 범위가 길면 이 크기로 나눠서 보내요'],
-        ['chatEntries', 'AI 진단: 한 번에 보내는 엔트리 수', 5, ''],
-    ].map(([key, label, stepBy, help]) => Object.assign(numField(label, key, ...SPEED_LIMITS[key], stepBy, `추천 ${SPEED_DEFAULTS[key]}${help}`), { key }));
+        ['freeBatch', '무료 번역 · 키워드 수', 1, ''],
+        ['freeDelay', '무료 번역 · 요청 간격 (ms)', 100, ' · 1000ms = 1초'],
+        ['aiBatch', 'AI 번역 · 키워드 수', 1, ' · 한 번에 많이 보내면 응답이 잘리거나 형식이 깨질 수 있어요'],
+        ['aiDelay', 'AI · 요청 간격 (ms)', 100, ''],
+        ['aiChunkChars', 'AI 번역 · 요청 글자 수 목표', 1000, ' · 긴 본문은 뒤가 잘려요. 고급 설정에서 나눠 보낼 수 있어요.'],
+        ['diagChunkChars', 'AI 진단 · 채팅 글자 수', 500, ' · 범위가 길면 이 크기로 나눠서 보내요'],
+        ['chatEntries', 'AI 진단 · 엔트리 수', 5, ''],
+    ].map(([key, label, stepBy, help]) => Object.assign(numField(s, label, key, ...SPEED_LIMITS[key], stepBy, `추천 ${SPEED_DEFAULTS[key]}${help}`), { key }));
     const speedInputs = Object.fromEntries(speedRows.map((row) => [row.key, row.input]));
     const restoreSpeed = () => {
         for (const [k, v] of Object.entries(SPEED_DEFAULTS)) { s[k] = v; speedInputs[k].value = v; }
@@ -59,12 +59,12 @@ export function buildSettingsTab(ui) {
             finally { ui.setBusy(false); }
         } });
     }
-    const tab = el('div', { class: 'wikt-tab', style: 'display:none' },
+    const tab = el('div', { class: 'wikt-tab wikt-settings', style: 'display:none' },
         el('h4', { text: 'AI 연결' }),
         el('div', { class: 'wikt-row' }, profSel),
         profNote,
         el('h4', { text: '번역 범위' }),
-        el('label', { class: 'checkbox_label' }, checkSetting('includeConstant', () => {
+        el('label', { class: 'checkbox_label' }, checkSetting(s, 'includeConstant', () => {
             if (!s.includeConstant) {
                 for (const id of ui.state.picked) {
                     if (ui.state.data?.entries?.[id]?.constant) ui.state.picked.delete(id);
@@ -80,17 +80,18 @@ export function buildSettingsTab(ui) {
             el('summary', { text: '번역 프롬프트 보기/수정' }),
             rulesArea,
             el('div', { class: 'wikt-row' },
-                el('div', { class: 'menu_button', text: '기본값 복원', onclick: () => { rulesArea.value = DEFAULT_RULES; s.aiRules = ''; save(); } }),
+                el('button', { type: 'button', class: 'menu_button', text: '기본값 복원', onclick: () => { rulesArea.value = DEFAULT_RULES; s.aiRules = ''; save(); } }),
                 el('small', { class: 'wikt-note', text: '선택한 언어별 지침, 켜 둔 자체 검수, 세계관 메모, JSON 형식과 키워드 목록은 자동으로 붙어요.' }))),
-        el('h4', { text: '속도 · 묶음 (과부하/차단 방지)' }),
-        ...speedRows,
-        el('div', { class: 'wikt-row' }, el('div', { class: 'menu_button', text: '속도 설정 추천값으로 복원', onclick: restoreSpeed })),
+        el('div', { class: 'wikt-speed-head' },
+            el('h4', { text: '속도 · 묶음' }),
+            el('button', { type: 'button', class: 'menu_button', text: '속도 설정 추천값으로 복원', onclick: restoreSpeed })),
+        el('div', { class: 'wikt-speed' }, speedRows),
         el('small', { class: 'wikt-note', text: '무료 번역은 실패하면 잠깐(3초 이상) 쉬고 한 번만 다시 시도해요. 그래도 안 되면 거기서 멈추고, 그때까지 된 것만 보여줘요.' }),
         el('details', {},
             el('summary', { text: '고급 설정' }),
-            el('label', { class: 'checkbox_label' }, checkSetting('allowOriginalUndo'), '되돌리기로 원본 키워드 삭제 허용 (권장하지 않음)'),
+            el('label', { class: 'checkbox_label' }, checkSetting(s, 'allowOriginalUndo'), '되돌리기로 원본 키워드 삭제 허용 (권장하지 않음)'),
             el('small', { class: 'wikt-note', text: '첫 로딩 시 기록한 기본·보조 키워드를 보호해요. 직접 삭제는 가능해요. 업데이트 전 기록은 처음 확인한 현재 상태를 기준으로 삼아요.' }),
-            el('label', { class: 'checkbox_label' }, checkSetting('splitFull'), '긴 전문을 나눠 전송 (AI 요청·비용 증가 가능)')),
+            el('label', { class: 'checkbox_label' }, checkSetting(s, 'splitFull'), '긴 전문을 나눠 전송 (AI 요청·비용 증가 가능)')),
         el('h4', { text: '저장 기록' }),
         el('label', { class: 'checkbox_label' }, auto, '마지막 결과 서버 자동 저장'),
         el('small', { class: 'wikt-note', text: '결과에 채팅 이름·호칭, 등장 횟수와 설정 요약이 포함돼요. 끄면 새 결과는 현재 페이지 메모리에만 남아요. 전환하면 목록을 다시 불러오며 기존 서버 파일은 따로 삭제해야 해요.' }),
@@ -108,9 +109,8 @@ export function buildSettingsTab(ui) {
                 toastr.success('추가 기록 삭제');
             })),
         el('h4', { text: '기타' }),
-        el('label', { class: 'checkbox_label' }, checkSetting('wiButton', syncWIButton), el('span', { text: '월드인포 편집창에 번역 버튼 표시' })),
+        el('label', { class: 'checkbox_label' }, checkSetting(s, 'wiButton', syncWIButton), el('span', { text: '월드인포 편집창에 번역 버튼 표시' })),
         el('small', { class: 'wikt-note', text: `되돌리기 기록(최근 ${MAX_UNDO}개)과 "확장이 추가한 키워드" 기록은 실리태번 사용자 파일에 저장돼서, 새로고침·다른 기기에서도 유지돼요.` }),
     );
-    ui.fillProfiles();
     return tab;
 }

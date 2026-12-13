@@ -45,8 +45,9 @@ export async function mountTranslator(presetBook, root, lifecycle) {
     ui.translationPool = () => ui.entriesOf(state.data).filter(e => !e.constant || (s.includeConstant && String(e.uid) !== state.rosterId));
     ui.translateTargets = () => ui.translationPool().filter(e => state.scope === 'all' || state.picked.has(String(e.uid)));
     ui.profileName = () => {
+        if (!s.aiProfile) return '현재 연결';
         const p = getProfiles().find((x) => x.id === s.aiProfile);
-        return p ? `프로필 "${p.name}"` : s.aiProfile ? '선택한 프로필 없음 (다시 선택 필요)' : '현재 연결';
+        return p ? `프로필 "${p.name}"` : '선택한 프로필 없음 (다시 선택 필요)';
     };
 
     // --- busy state, progress, errors ---
@@ -67,7 +68,8 @@ export async function mountTranslator(presetBook, root, lifecycle) {
     };
     ui.onStop = () => {
         if (state.job) { state.job.cancel = true; state.job.controller.abort(); }
-        ui.status.textContent = ui.diagStatus.textContent = '중지하는 중… (지금 보내는 요청이 끝나면 멈춰요)';
+        ui.status.textContent = '중지하는 중… (지금 보내는 요청이 끝나면 멈춰요)';
+        if (ui.diagStatus) ui.diagStatus.textContent = ui.status.textContent;
     };
     ui.phase = (label, total, target = ui.status) => {
         let done = 0;
@@ -213,8 +215,8 @@ export async function mountTranslator(presetBook, root, lifecycle) {
         state.job = job;
         job.popupOpen = true;
         ui.setBusy(true);
-        const target = job.kind === 'translate' ? ui.status : ui.diagStatus;
         if (job.kind !== 'translate') showTab('d');
+        const target = job.kind === 'translate' ? ui.status : ui.diagStatus;
         const tick = async () => {
             if (state.closed) { clearInterval(timer); return; }
             if (!job.done) { target.textContent = `⏳ 백그라운드에서 진행 중 — ${job.text || '준비 중'}`; return; }
@@ -281,16 +283,32 @@ export async function mountTranslator(presetBook, root, lifecycle) {
     ui.tabBtnD = el('div', { class: 'wikt-tabbtn', text: '진단', title: '채팅에서 안 걸리는 키워드 정리, 실제 표기 학습' });
     buildResults(ui);
     buildWikidata(ui);
-    const tabs = { t: buildTranslateTab(ui), d: buildDiagTab(ui), s: buildSettingsTab(ui) };
+    const tabs = { t: buildTranslateTab(ui) };
+    // Leave hidden tabs unbuilt. Only retain the latest restored diagnosis until first use.
+    let pendingDiag;
+    ui.clearDiag = () => { pendingDiag = null; };
+    ui.refreshDiagBadge = () => {};
+    ui.renderDiag = (data, summary) => { pendingDiag = { data, summary }; };
     const tabBtns = { t: el('div', { class: 'wikt-tabbtn active', text: '번역' }), d: ui.tabBtnD, s: el('div', { class: 'wikt-tabbtn', text: '설정' }) };
     function showTab(which) {
-        for (const k of Object.keys(tabs)) {
-            tabs[k].style.display = which === k ? '' : 'none';
+        if (!tabs[which]) {
+            const tab = which === 'd' ? buildDiagTab(ui) : buildSettingsTab(ui);
+            tabs[which] = tab;
+            tab.inert = !!state.loading;
+            root.append(tab);
+            if (which === 'd') {
+                if (pendingDiag) ui.renderDiag(pendingDiag.data, pendingDiag.summary);
+                pendingDiag = null;
+                ui.setBusy(!!state.busy);
+            }
+        }
+        for (const k of Object.keys(tabBtns)) {
+            if (tabs[k]) tabs[k].style.display = which === k ? '' : 'none';
             tabBtns[k].classList.toggle('active', which === k);
         }
         if (which === 's') ui.fillProfiles();
         ui.updateVisibility();
-        ui.diagBookLabel.textContent = state.book + (state.scope === 'pick' ? ` · 선택한 엔트리 ${state.picked.size}개` : ' · 전체 엔트리');
+        if (which === 'd') ui.diagBookLabel.textContent = state.book + (state.scope === 'pick' ? ` · 선택한 엔트리 ${state.picked.size}개` : ' · 전체 엔트리');
     }
     for (const k of Object.keys(tabBtns)) tabBtns[k].addEventListener('click', () => showTab(k));
 
@@ -314,8 +332,6 @@ export async function mountTranslator(presetBook, root, lifecycle) {
         el('div', { class: 'wikt-tabs' }, tabBtns.t, tabBtns.d, tabBtns.s),
         loading,
         tabs.t,
-        tabs.d,
-        tabs.s,
     );
 
     lifecycle.onClosing = async () => {

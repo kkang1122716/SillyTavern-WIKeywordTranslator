@@ -32,11 +32,11 @@ export function buildTranslateTab(ui) {
             el('div', { class: 'menu_button', text: '전체 해제', onclick: () => setAllPicked(false) }),
             pickCount),
         pickList);
-    const secCb = checkSetting('includeSecondary', updateVisibility);
-    const aliasCb = checkSetting('aliasFromContent', updateVisibility);
+    const secCb = checkSetting(s, 'includeSecondary', updateVisibility);
+    const aliasCb = checkSetting(s, 'aliasFromContent', updateVisibility);
 
     // ===== step 2: languages =====
-    const langBoxes = langChecks('langs', updateVisibility);
+    const langBoxes = langChecks(s, 'langs', updateVisibility);
 
     // ===== step 3: how =====
     const provCards = Object.entries(PROVIDER_CARDS).map(([k, [name, cost]]) => {
@@ -53,11 +53,11 @@ export function buildTranslateTab(ui) {
     const snippetBox = picker.box;
     ui.refreshSnippet = () => { if (s.aiContext === 'snippet') picker.refresh(); };
     // experimental: keywords only first, content only for the keywords the AI was unsure about
-    const cheapCb = checkSetting('cheapRetry', updateVisibility);
+    const cheapCb = checkSetting(s, 'cheapRetry', updateVisibility);
     const cheapBox = el('label', { class: 'wikt-check' }, cheapCb, el('span', {}, el('span', { text: '저렴하게 (실험판)' }),
         el('small', { class: 'wikt-note', text: '먼저 키워드만 보내서 번역하고, AI가 헷갈린다고 한 키워드나 답이 빈 키워드만 위에서 고른 본문을 붙여 다시 물어봐요. 엔트리가 많을 때 토큰이 크게 줄어요. AI가 틀렸는데 헷갈린다고 안 하면 그대로 남을 수 있어요.' })));
     const ctxNote = el('small', { class: 'wikt-note' });
-    const linkCb = checkSetting('aiLinked', updateVisibility);
+    const linkCb = checkSetting(s, 'aiLinked', updateVisibility);
     const roster = el('select', { class: 'text_pole', 'aria-label': '상시 명부 참고' });
     const rosterBox = el('div', {},
         el('div', { class: 'wikt-label', text: '상시 명부 참고 (선택)' }), roster,
@@ -75,10 +75,10 @@ export function buildTranslateTab(ui) {
         ui.renderPickList();
         ui.updateVisibility();
     });
-    const selfCheckBox = el('label', { class: 'wikt-check' }, checkSetting('aiSelfCheck', updateVisibility),
+    const selfCheckBox = el('label', { class: 'wikt-check' }, checkSetting(s, 'aiSelfCheck', updateVisibility),
         el('span', {}, el('span', { text: '출력 전 자체 검수' }),
             el('small', { class: 'wikt-note', text: '같은 AI 요청에서 키워드 누락과 잘못된 후보를 점검해요. 검수 지침만큼 입력 토큰이 늘어요.' })));
-    const separateCb = checkSetting('perEntry');
+    const separateCb = checkSetting(s, 'perEntry');
     const ctxBox = el('div', { class: 'wikt-ctxbox' },
         el('div', { class: 'wikt-label', text: 'AI에게 보낼 정보' }),
         el('div', { class: 'wikt-seg', role: 'radiogroup', 'aria-label': 'AI에게 보낼 정보' }, ctxRadios),
@@ -94,9 +94,9 @@ export function buildTranslateTab(ui) {
     const aiInfo = el('small', { class: 'wikt-note' });
 
     // ===== step 4: checks and run =====
-    const backCb = checkSetting('verifyBack', updateVisibility);
-    const backSel = selectSetting('backProvider', [['free', '무료 번역기로 (토큰 0)'], ['ai', 'AI로 (토큰 소모)']], updateVisibility);
-    const cmpCb = checkSetting('verifyCompare', updateVisibility);
+    const backCb = checkSetting(s, 'verifyBack', updateVisibility);
+    const backSel = selectSetting(s, 'backProvider', [['free', '무료 번역기로 (토큰 0)'], ['ai', 'AI로 (토큰 소모)']], updateVisibility);
+    const cmpCb = checkSetting(s, 'verifyCompare', updateVisibility);
     const cmpLabelText = el('span', {});
 
     const status = el('div', { class: 'wikt-status' });

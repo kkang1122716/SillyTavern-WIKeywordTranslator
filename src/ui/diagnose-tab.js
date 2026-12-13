@@ -11,18 +11,18 @@ export function buildDiagTab(ui) {
 
     const diagBookLabel = el('b', {});
     ui.diagBookLabel = diagBookLabel;
-    const recentRow = numField('최근 메시지 수', 'diagMsgs', 1, 100000, 10, '추천 100');
+    const recentRow = numField(s, '최근 메시지 수', 'diagMsgs', 1, 100000, 10, '추천 100');
     const rangeRow = el('div', { class: 'wikt-row' },
-        numField('시작 #', 'diagFrom', 0, 10000000, 1), numField('끝 #', 'diagTo', 0, 10000000, 1),
+        numField(s, '시작 #', 'diagFrom', 0, 10000000, 1), numField(s, '끝 #', 'diagTo', 0, 10000000, 1),
         el('small', { class: 'wikt-note', text: '메시지 위에 보이는 #번호 기준' }));
     const updateRangeUI = () => {
         recentRow.style.display = s.diagRange === 'recent' ? '' : 'none';
         rangeRow.style.display = s.diagRange === 'range' ? '' : 'none';
     };
-    const diagRangeSel = selectSetting('diagRange', [['recent', '최근 N개 메시지'], ['range', '메시지 번호 지정'], ['all', '채팅 전체']], updateRangeUI);
-    const diagHiddenCb = checkSetting('diagHidden');
-    const diagScopeSel = selectSetting('diagScope', [['added', '이 확장이 추가한 키워드만 (추천)'], ['all', '모든 키워드 (직접 넣은 것 포함)']], () => refreshDiagBadge());
-    const diagSecCb = checkSetting('diagSecondary', () => refreshDiagBadge());
+    const diagRangeSel = selectSetting(s, 'diagRange', [['recent', '최근 N개 메시지'], ['range', '메시지 번호 지정'], ['all', '채팅 전체']], updateRangeUI);
+    const diagHiddenCb = checkSetting(s, 'diagHidden');
+    const diagScopeSel = selectSetting(s, 'diagScope', [['added', '이 확장이 추가한 키워드만 (추천)'], ['all', '모든 키워드 (직접 넣은 것 포함)']], () => refreshDiagBadge());
+    const diagSecCb = checkSetting(s, 'diagSecondary', () => refreshDiagBadge());
 
     const diagStatus = el('div', { class: 'wikt-status' });
     ui.diagStatus = diagStatus;
@@ -37,12 +37,12 @@ export function buildDiagTab(ui) {
     diagUndoBtn.addEventListener('click', ui.onUndo);
 
     // language cleanup (before re-translating); 'chat' = forms learned from chat by the AI diagnosis
-    const cleanLangBoxes = langChecks('cleanLangs', null, ['chat']);
+    const cleanLangBoxes = langChecks(s, 'cleanLangs', null, ['chat']);
     const cleanChatCb = el('input', { type: 'checkbox', value: 'chat', checked: s.cleanLangs.includes('chat') });
     cleanChatCb.addEventListener('change', () => {
         s.cleanLangs = s.cleanLangs.filter((x) => x !== 'chat').concat(cleanChatCb.checked ? ['chat'] : []); save();
     });
-    const cleanScopeSel = selectSetting('cleanScope', [['added', '이 확장이 추가한 키워드만 (언어 기록으로 정확히)'], ['all', '모든 키워드 (글자 종류로 추정)']]);
+    const cleanScopeSel = selectSetting(s, 'cleanScope', [['added', '이 확장이 추가한 키워드만 (언어 기록으로 정확히)'], ['all', '모든 키워드 (글자 종류로 추정)']]);
     const cleanBtn = el('div', { class: 'menu_button menu_button_icon' }, el('i', { class: 'fa-solid fa-broom' }), el('span', { text: '지울 키워드 미리보기' }));
     ui.busyButtons.push(quickBtn, aiDiagBtn, diagApplyBtn, cleanBtn, diagUndoBtn, clearDiagBtn);
     ui.stopButtons.push(diagStopBtn);

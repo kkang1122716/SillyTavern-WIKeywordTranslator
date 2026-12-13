@@ -2,6 +2,14 @@
 import { ctx, el, getSettings } from '../core.js';
 // All entry points share one popup. Show feedback before downloading the editor.
 let opening = false;
+let windowModule;
+function loadWindow() {
+    // Reuse only the code. Book, profile, and popup state are fresh on each open.
+    return windowModule ??= import('./window.js').catch(error => {
+        windowModule = undefined;
+        throw error;
+    });
+}
 export async function openTranslator(presetBook) {
     if (opening) return;
     opening = true;
@@ -16,7 +24,7 @@ export async function openTranslator(presetBook) {
     async function mount() {
         host.replaceChildren(el('p', { role: 'status', text: '키워드 번역기를 여는 중…' }));
         try {
-            const { mountTranslator } = await import('./window.js');
+            const { mountTranslator } = await loadWindow();
             if (!lifecycle.closed) await mountTranslator(presetBook, host, lifecycle);
         } catch (error) {
             console.error('[WIKT] open', error);
