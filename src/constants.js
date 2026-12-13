@@ -69,7 +69,7 @@ export const SPEED_DEFAULTS = Object.freeze({
 export const SPEED_LIMITS = Object.freeze({
     freeBatch: [1, 50],
     freeDelay: [0, 30000],
-    aiBatch: [5, 100],
+    aiBatch: [5, 200],
     aiDelay: [0, 60000],
     chatEntries: [5, 200],
     diagChunkChars: [1000, 60000],
@@ -82,6 +82,10 @@ export const defaultSettings = Object.freeze({
     includeSecondary: false,
     aiHint: '',
     aiProfile: '',      // '' = current connection
+    aiParallel: 1,
+    aiDistribute: false,
+    aiExtras: [],
+    largeBatch: false,
     aiSelfCheck: false,
     aiRules: '',        // '' = DEFAULT_RULES
     aiContext: 'keywords', // what AI translation sees: 'keywords' | 'snippet' | 'full'

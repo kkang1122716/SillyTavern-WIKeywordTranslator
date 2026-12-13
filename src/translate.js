@@ -1,6 +1,7 @@
 // Translation: free translators (Google/Bing via ST server), AI requests and prompts,
 // links between entries, and the checks shown on results.
 import { AI_SYSTEM, DEFAULT_RULES, SELF_CHECK, TARGET_RULES, langEn } from './constants.js';
+import { makePlan, scheduleChunks } from './parallel.js';
 import { snippetOf } from './snippet.js';
 import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, waitForRequest, speed } from './core.js';
 
@@ -99,14 +100,13 @@ export function getProfiles() {
 }
 
 /** Sends one request to the chosen connection profile, or the current connection when none is set. */
-async function callAI(userPrompt, maxTokens, system = AI_SYSTEM) {
-    const s = getSettings();
+async function callAI(userPrompt, maxTokens, system = AI_SYSTEM, profileId = getSettings().aiProfile) {
     const c = ctx();
-    if (s.aiProfile) {
-        const profile = getProfiles().find((p) => p.id === s.aiProfile);
+    if (profileId) {
+        const profile = getProfiles().find((p) => p.id === profileId);
         if (!profile) throw new Error('선택한 연결 프로필을 찾지 못했어요. 설정 탭에서 프로필을 다시 골라 주세요.');
         const res = await c.ConnectionManagerRequestService.sendRequest(
-            s.aiProfile,
+            profileId,
             [{ role: 'system', content: system }, { role: 'user', content: userPrompt }],
             maxTokens,
             { stream: false, extractData: true, includePreset: true, includeInstruct: true },
@@ -126,8 +126,8 @@ function parseJsonLoose(s) {
     return JSON.parse(s.slice(a, b + 1));
 }
 
-export async function callAIJson(prompt, maxTokens, system) {
-    const raw = await callAI(prompt, maxTokens, system);
+export async function callAIJson(prompt, maxTokens, system, profileId) {
+    const raw = await callAI(prompt, maxTokens, system, profileId);
     try { return parseJsonLoose(raw); }
     catch { throw new Error('AI 응답 형식을 확인할 수 없어요.'); }
 }
@@ -395,14 +395,11 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
 }
 
 /** need: Map(lang → Map(text → entry)); fills out: Map(`${lang}\0${text}` → string[]) */
-export async function aiTranslateNeed(need, progress, isCancelled, out = new Map(), link = null, mode = undefined, lookup = null) {
+export async function aiTranslateNeed(need, progress, isCancelled, out = new Map(), link = null, mode = undefined, lookup = null, plan = makePlan(getSettings(), getProfiles())) {
     const delay = speed('aiDelay');
     const langs = [...need.keys()].filter((l) => need.get(l).size);
     const chunks = buildAIChunks(need, link, mode, lookup);
-    for (let i = 0; i < chunks.length; i++) {
-        if (isCancelled()) break;
-        if (i > 0) await waitForRequest(delay, isCancelled);
-        if (isCancelled()) break;
+    await scheduleChunks(chunks, link, plan, delay, isCancelled, async (i, profileId, slot) => {
         const { prompt, order } = buildAIPrompt(chunks[i], langs, link, mode);
         out.sent ??= new Map();
         for (const g of chunks[i]) {
@@ -411,7 +408,7 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
             const key = String(g.entry.uid);
             out.sent.set(key, { mode: actual, length: Math.max(n, out.sent.get(key)?.length || 0) });
         }
-        const json = await callAIJson(prompt, Math.min(8000, 400 + order.length * langs.length * 40));
+        const json = await callAIJson(prompt, Math.min(8000, 400 + order.length * langs.length * 40), AI_SYSTEM, profileId);
         order.forEach((t, j) => {
             const row = json[String(j + 1)];
             if (!row || typeof row !== 'object') return;
@@ -420,6 +417,10 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
             if (uncertain) link?.decided.delete(t);
             for (const l of langs) {
                 if (!need.get(l).has(t)) continue;
+                if (plan.ids.length > 1) {
+                    out.sources ??= new Map();
+                    out.sources.set(l + '\0' + t, slot);
+                }
                 const v = row[l];
                 const arr = (Array.isArray(v) ? v : (v ? [v] : [])).map(String);
                 const key = l + '\0' + t;
@@ -432,12 +433,12 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
             }
         });
         progress(order.length);
-    }
+    });
     return out;
 }
 
 /** Plain list translation by AI (used for back-translation). Returns Map(text → result). */
-export async function aiTranslateList(texts, lang, progress, isCancelled, out = new Map()) {
+export async function aiTranslateList(texts, lang, progress, isCancelled, out = new Map(), profileId = getSettings().aiProfile) {
     const s = getSettings();
     const limit = speed('aiBatch');
     const delay = speed('aiDelay');
@@ -453,7 +454,7 @@ export async function aiTranslateList(texts, lang, progress, isCancelled, out = 
             '',
             ...part.map((t, j) => `${j + 1}. ${t}`),
         ].filter((x) => x !== '').join('\n');
-        const json = await callAIJson(prompt, Math.min(4000, 200 + part.length * 30));
+        const json = await callAIJson(prompt, Math.min(4000, 200 + part.length * 30), AI_SYSTEM, profileId);
         part.forEach((t, j) => {
             const v = json[String(j + 1)];
             if (v != null) out.set(t, String(Array.isArray(v) ? v[0] : v));

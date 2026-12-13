@@ -11,6 +11,20 @@ export function buildSettingsTab(ui) {
 
     const profSel = el('select', { 'aria-label': 'AI 연결', class: 'text_pole' });
     const profNote = el('small', { class: 'wikt-note', text: '저장된 연결 프로필이 없어서 현재 연결만 쓸 수 있어요. (API 연결 화면의 Connection Profile에서 저장 가능)' });
+    const count = el('select', { class: 'text_pole', 'aria-label': '동시 요청 수' },
+        ['1개 · 순차 처리', '2개 · 병렬', '3개 · 병렬', '4개 · 고급', '5개 · 고급'].map((text, i) =>
+            el('option', { value: i + 1, text })));
+    count.value = s.aiParallel;
+    const extra = el('div', { class: 'wikt-parallel' });
+    const mixed = checkSetting(s, 'aiDistribute', () => ui.fillProfiles());
+    const parallelOptions = el('div', {},
+        el('label', { class: 'checkbox_label' }, mixed, '여러 연결 프로필로 분산'),
+        extra,
+        el('small', { class: 'wikt-note', text: '저장된 프로필이 필요해요. 분산을 끄면 위 프로필 하나로 동시에 요청해요. 2개부터 시작하세요. 한도와 채팅 속도에 영향을 줄 수 있어요.' }));
+    count.onchange = () => {
+        s.aiParallel = Number(count.value);
+        save(); ui.fillProfiles(); ui.updateVisibility();
+    };
     ui.fillProfiles = () => {
         const profiles = getProfiles();
         profSel.replaceChildren(
@@ -18,6 +32,18 @@ export function buildSettingsTab(ui) {
             ...profiles.map((p) => el('option', { value: p.id, text: `프로필: ${p.name}` })));
         profSel.value = profiles.some((p) => p.id === s.aiProfile) ? s.aiProfile : '';
         profNote.style.display = profiles.length ? 'none' : '';
+        parallelOptions.hidden = s.aiParallel <= 1;
+        extra.replaceChildren();
+        if (!s.aiDistribute) return;
+        for (let i = 0; i < s.aiParallel - 1; i++) {
+            const label = '추가 연결 ' + (i + 2);
+            const sel = el('select', { class: 'text_pole', 'aria-label': label },
+                el('option', { value: '', text: '프로필 선택' }),
+                profiles.map(p => el('option', { value: p.id, text: p.name })));
+            sel.value = profiles.some(p => p.id === s.aiExtras[i]) ? s.aiExtras[i] : '';
+            sel.onchange = () => { s.aiExtras[i] = sel.value; save(); };
+            extra.append(el('label', { class: 'wikt-row' }, label, sel));
+        }
     };
     profSel.addEventListener('change', () => { s.aiProfile = profSel.value; save(); ui.updateVisibility(); });
 
@@ -28,13 +54,23 @@ export function buildSettingsTab(ui) {
     const speedRows = [
         ['freeBatch', '무료 번역 · 키워드 수', 1, ''],
         ['freeDelay', '무료 번역 · 요청 간격 (ms)', 100, ' · 1000ms = 1초'],
-        ['aiBatch', 'AI 번역 · 키워드 수', 1, ' · 한 번에 많이 보내면 응답이 잘리거나 형식이 깨질 수 있어요'],
+        ['aiBatch', 'AI 번역 · 키워드 수', 1, ' · 최대 100개, 고급 설정에서 200개까지 허용'],
         ['aiDelay', 'AI · 요청 간격 (ms)', 100, ''],
         ['aiChunkChars', 'AI 번역 · 요청 글자 수 목표', 1000, ' · 긴 본문은 뒤가 잘려요. 고급 설정에서 나눠 보낼 수 있어요.'],
         ['diagChunkChars', 'AI 진단 · 채팅 글자 수', 500, ' · 범위가 길면 이 크기로 나눠서 보내요'],
         ['chatEntries', 'AI 진단 · 엔트리 수', 5, ''],
     ].map(([key, label, stepBy, help]) => Object.assign(numField(s, label, key, ...SPEED_LIMITS[key], stepBy, `추천 ${SPEED_DEFAULTS[key]}${help}`), { key }));
     const speedInputs = Object.fromEntries(speedRows.map((row) => [row.key, row.input]));
+    function updateBatchLimit() {
+        const field = speedInputs.aiBatch;
+        field.max = s.largeBatch ? 200 : 100;
+        if (s.aiBatch > Number(field.max)) {
+            s.aiBatch = Number(field.max);
+            field.value = s.aiBatch;
+            save();
+        }
+    }
+    updateBatchLimit();
     const restoreSpeed = () => {
         for (const [k, v] of Object.entries(SPEED_DEFAULTS)) { s[k] = v; speedInputs[k].value = v; }
         save();
@@ -63,6 +99,9 @@ export function buildSettingsTab(ui) {
         el('h4', { text: 'AI 연결' }),
         el('div', { class: 'wikt-row' }, profSel),
         profNote,
+        el('label', { class: 'wikt-row' }, '동시 요청 수', count),
+        parallelOptions,
+        el('small', { class: 'wikt-note', text: 'AI 키워드 번역과 AI 교차 비교에 적용해요. 요청 간격은 각 연결의 응답 후 대기 시간이에요.' }),
         el('h4', { text: '번역 범위' }),
         el('label', { class: 'checkbox_label' }, checkSetting(s, 'includeConstant', () => {
             if (!s.includeConstant) {
@@ -89,6 +128,8 @@ export function buildSettingsTab(ui) {
         el('small', { class: 'wikt-note', text: '무료 번역은 실패하면 잠깐(3초 이상) 쉬고 한 번만 다시 시도해요. 그래도 안 되면 거기서 멈추고, 그때까지 된 것만 보여줘요.' }),
         el('details', {},
             el('summary', { text: '고급 설정' }),
+            el('label', { class: 'checkbox_label' }, checkSetting(s, 'largeBatch', updateBatchLimit), 'AI 한 번에 최대 200개 허용'),
+            el('small', { class: 'wikt-note', text: '기본 상한은 100개예요. 큰 묶음은 응답 누락이나 잘림이 늘 수 있어요. 끄면 100개를 넘는 설정값은 100으로 돌아가요.' }),
             el('label', { class: 'checkbox_label' }, checkSetting(s, 'allowOriginalUndo'), '되돌리기로 원본 키워드 삭제 허용 (권장하지 않음)'),
             el('small', { class: 'wikt-note', text: '첫 로딩 시 기록한 기본·보조 키워드를 보호해요. 직접 삭제는 가능해요. 업데이트 전 기록은 처음 확인한 현재 상태를 기준으로 삼아요.' }),
             el('label', { class: 'checkbox_label' }, checkSetting(s, 'splitFull'), '긴 전문을 나눠 전송 (AI 요청·비용 증가 가능)')),

@@ -46,7 +46,11 @@ export function getSettings() {
 }
 export const save = () => ctx().saveSettingsDebounced();
 /** A speed setting (batch size, delay, chunk size), kept within its allowed range. */
-export const speed = (key) => clampInt(getSettings()[key], ...SPEED_LIMITS[key], SPEED_DEFAULTS[key]);
+export function speed(key) {
+    const s = getSettings();
+    const value = clampInt(s[key], ...SPEED_LIMITS[key], SPEED_DEFAULTS[key]);
+    return key === 'aiBatch' && !s.largeBatch ? Math.min(100, value) : value;
+}
 
 // ---------- small DOM helper (textContent only, no innerHTML from data) ----------
 export function el(tag, attrs = {}, ...children) {

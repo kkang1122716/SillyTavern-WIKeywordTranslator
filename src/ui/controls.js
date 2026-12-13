@@ -51,7 +51,7 @@ export function langChecks(s, key, after, keep = []) {
 /** Number box for a setting, kept within min..max. */
 export function numField(s, label, key, min, max, step, help) {
     const inp = el('input', { class: 'text_pole wikt-num', 'aria-label': label, type: 'number', min, max, step, value: s[key] });
-    inp.addEventListener('input', () => { s[key] = clampInt(inp.value, min, max, defaultSettings[key]); save(); });
+    inp.addEventListener('input', () => { s[key] = clampInt(inp.value, min, Number(inp.max), defaultSettings[key]); save(); });
     inp.addEventListener('change', () => { inp.value = s[key]; });
     const row = el('div', { class: 'wikt-setrow' }, el('span', { class: 'wikt-setlabel', text: label }), inp,
         help ? el('small', { class: 'wikt-note', text: help }) : null);
