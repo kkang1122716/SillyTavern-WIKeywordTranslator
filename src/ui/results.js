@@ -1,9 +1,29 @@
 // Step 5 of the translate tab: result cards with their checks, editing, and applying.
 import { langLabel } from '../constants.js';
-import { detectLang, el, entryText, isRegexKey, markTerms, splitInput } from '../core.js';
+import { detectLang, el, entryText, isRegexKey, markTerms, norm, splitInput } from '../core.js';
 import { backOk, cmpOk, isSuspicious } from '../translate.js';
 import { snippetLabel, snippetOf } from '../snippet.js';
 import { step } from './controls.js';
+
+// Capture a single token's boundaries once. Keep other edits, delimiters and spacing intact.
+export function keywordSlot(value, word) {
+    const reserved = new Set();
+    let start = -1;
+    for (const match of value.matchAll(/[^,，]+/gu)) {
+        const token = match[0].trim();
+        if (token !== word) reserved.add(norm(token));
+        else if (start !== -1) return null;
+        else start = match.index + match[0].indexOf(token);
+    }
+    if (start === -1) return null;
+    const before = value.slice(0, start), after = value.slice(start + word.length);
+    return next => {
+        const text = next.trim();
+        if (!text || /[,，]/u.test(text)) return { error: '쉼표 없이 키워드 하나를 입력해 주세요.' };
+        if (text !== word && reserved.has(norm(text))) return { error: '이 칸에 이미 있는 키워드예요.' };
+        return { text, value: before + text + after };
+    };
+}
 
 export function buildResults(ui) {
     const { s, state } = ui;
@@ -33,32 +53,75 @@ export function buildResults(ui) {
         el('div', { class: 'wikt-bar' }, clearTransBtn, applyBtn));
     ui.resultsSec = resultsSec;
 
-    function replaceInInput(inp, from, to) {
-        const parts = splitInput(inp.value).map((x) => (x === from ? to : x));
-        inp.value = [...new Set(parts)].join(', ');
-    }
-
-    function renderChecks(adds, inp, onChange) {
-        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.variant || a.alias);
-        if (!anyCheck) return null;
+    function renderChecks(row, adds, inp, onChange) {
         const box = el('div', { class: 'wikt-checks' });
-        const refreshWarn = () => { box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious)); updateResultCounts(); };
-        // swap to an alternative, remembering the first original so it can always be restored
-        const swapTo = (a, chip, to) => {
-            if (a.orig == null) a.orig = a.t;
-            replaceInInput(inp, a.t, to);
-            a.t = to;
-            if (a.t === a.orig) delete a.orig;
+        function refresh(a, chip) {
             chip.replaceWith(makeChip(a));
-            refreshWarn();
-            onChange();
-        };
-        const swapBtn = (text, onclick) => el('span', { class: 'menu_button wikt-swap', text, onclick });
+            box.closest('.wikt-item')?.classList.toggle('has-warn', hasWarning(row));
+            updateResultCounts();
+        }
+        const swapBtn = (text, onclick) => el('button', { type: 'button', class: 'menu_button wikt-swap', text, onclick });
+        function beginEdit(a, chip, replacement) {
+            const slot = keywordSlot(inp.value, a.t);
+            if (!slot) {
+                toastr.info('위 키워드 칸에서 이 단어가 삭제·변경됐거나 중복돼 있어요. 해당 칸을 확인해 주세요.');
+                return;
+            }
+            const initial = a.t;
+            const original = a.orig ?? initial;
+            function setWord(next) {
+                if (next.text === a.t) return;
+                inp.value = next.value;
+                a.t = next.text;
+                if (a.t === original) delete a.orig;
+                else a.orig = original;
+                onChange();
+            }
+            if (replacement != null) {
+                const next = slot(replacement);
+                if (next.error) return toastr.info(next.error);
+                setWord(next);
+                refresh(a, chip);
+                return;
+            }
+            const field = el('input', { type: 'text', class: 'text_pole wikt-inline-word', value: initial, 'aria-label': initial + ' 수정' });
+            const error = el('small', { class: 'wikt-bad', role: 'alert' });
+            const done = swapBtn('완료', () => field.blur());
+            done.onmousedown = e => e.preventDefault();
+            const head = chip.querySelector('.wikt-chiphead');
+            head.replaceChildren(field, done);
+            head.after(error);
+            let cancelled = false;
+            function sync() {
+                const next = slot(field.value);
+                error.textContent = next.error || '';
+                field.setAttribute('aria-invalid', String(!!next.error));
+                setWord(next.error ? slot(initial) : next);
+            }
+            field.oninput = sync;
+            field.onkeydown = e => {
+                if (e.isComposing || e.keyCode === 229 || !['Escape', 'Enter'].includes(e.key)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                cancelled = e.key === 'Escape';
+                if (cancelled || !slot(field.value).error) field.blur();
+            };
+            field.onblur = () => {
+                if (cancelled) setWord(slot(initial));
+                else {
+                    sync();
+                    if (error.textContent) toastr.info(error.textContent + ' 이전 값으로 유지했어요.');
+                }
+                refresh(a, chip);
+            };
+            field.focus();
+            field.select();
+        }
         const makeChip = (a) => {
             const bad = isSuspicious(a);
             const meta = [el('span', { class: 'wikt-src', text: a.alias ? `← 본문에 적힌 ${a.alias}` : `← ${a.src}` })];
             const acts = [];
-            if (a.hits != null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
+            if (a.hits != null && a.orig == null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
             if (a.unsure && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: 'AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
             if (a.variant && !a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: '같은 원어의 다른 엔트리 표기 · ' + a.variant + ' (다른 뜻일 수 있어요)' }));
             if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
@@ -70,16 +133,17 @@ export function buildResults(ui) {
                 if (cmpOk(a)) meta.push(el('span', { class: 'wikt-ok', text: `${label}도 같음` }));
                 else {
                     meta.push(el('span', { class: 'wikt-bad', text: `${label}: ${a.alt.join(' / ') || '(없음)'}` }));
-                    for (const alt of a.alt.slice(0, 2)) acts.push(swapBtn(`${alt}(으)로 바꾸기`, () => swapTo(a, chip, alt)));
+                    for (const alt of a.alt.slice(0, 2)) acts.push(swapBtn(`${alt}(으)로 바꾸기`, () => beginEdit(a, chip, alt)));
                 }
             }
             if (a.orig != null) {
                 meta.push(el('span', { class: 'wikt-src', text: `원래: ${a.orig}` }));
-                acts.push(swapBtn(`↩ 원래대로 (${a.orig})`, () => swapTo(a, chip, a.orig)));
+                acts.push(swapBtn(`↩ 원래대로 (${a.orig})`, () => beginEdit(a, chip, a.orig)));
             }
             chip = el('div', { class: `wikt-chip ${bad ? 'is-bad' : 'is-ok'}` },
-                el('div', { class: 'wikt-chiphead' }, el('span', { class: bad ? 'wikt-bad' : 'wikt-ok', text: bad ? '⚠️' : '✔' }),
-                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: (a.langs || [a.lang]).map(langLabel).join(' · ') })),
+                el('div', { class: 'wikt-chiphead' }, el('span', { class: bad ? 'wikt-bad' : 'wikt-ok', text: bad ? '확인' : a.orig != null ? '수정됨' : '✔' }),
+                    el('b', { text: a.t }), el('small', { class: 'wikt-tag', text: (a.langs || [a.lang]).map(langLabel).join(' · ') }),
+                    el('button', { type: 'button', class: 'menu_button wikt-swap wikt-edit', text: '수정', 'aria-label': a.t + ' 수정', onclick: () => beginEdit(a, chip) })),
                 el('small', { class: 'wikt-chipmeta' }, meta),
                 acts.length ? el('div', { class: 'wikt-chipacts' }, acts) : null);
             return chip;
@@ -132,8 +196,8 @@ export function buildResults(ui) {
                 const remember = () => { (r.value ??= {})[f] = inp.value; ui.persist('translate', r); };
                 inp.addEventListener('input', remember);
                 item.append(el('div', { class: 'wikt-addrow' }, el('small', { text: f === 'key' ? '+ 추가 키워드' : '+ 보조 키워드' }), inp));
-                const checks = renderChecks(adds, inp, remember);
-                if (checks) item.append(checks);
+                const checks = renderChecks(r, adds, inp, remember);
+                item.append(checks);
             }
             if (hasWarning(r)) item.classList.add('has-warn');
             preview.append(item);

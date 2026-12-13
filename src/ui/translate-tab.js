@@ -104,7 +104,53 @@ export function buildTranslateTab(ui) {
     ui.status = status;
     const retry = el('button', { type: 'button', class: 'menu_button', text: '실패·미번역만 재시도', onclick: () => run('missing') });
     const selected = el('button', { type: 'button', class: 'menu_button', text: '체크한 엔트리 재번역', onclick: () => run('selected') });
+    const failureTitle = el('summary');
+    const failureList = el('div', { class: 'wikt-failure-list' });
+    const failures = el('details', { class: 'wikt-failures' }, failureTitle, failureList);
+    let shownFailures;
+    function renderFailures() {
+        if (!failures.open) {
+            if (shownFailures && shownFailures !== state.missing) {
+                failureList.replaceChildren();
+                shownFailures = null;
+            }
+            return;
+        }
+        if (shownFailures === state.missing) return;
+        const items = shownFailures = state.missing || [];
+        failureList.replaceChildren();
+        let index = 0;
+        const more = el('button', { type: 'button', class: 'menu_button wikt-swap', onclick: next });
+        function next() {
+            more.remove();
+            const page = document.createDocumentFragment();
+            for (const [uid, lang, word, , reason] of items.slice(index, index + 40)) {
+                const entry = state.data?.entries?.[uid];
+                page.append(el('div', { class: 'wikt-failure' },
+                    el('b', { text: word }),
+                    el('span', { class: 'wikt-bad', text: reason || '이전 기록에 사유 없음' }),
+                    el('small', { text: [langLabel(lang), '#' + uid, entry && entryTitle(entry)].filter(Boolean).join(' · ') })));
+            }
+            index += 40;
+            if (index < items.length) {
+                more.textContent = '더 보기 · 남은 항목 ' + (items.length - index);
+                page.append(more);
+            }
+            failureList.append(page);
+        }
+        next();
+    }
+    failures.ontoggle = renderFailures;
     ui.showRetry = () => {
+        failures.hidden = !state.missing?.length;
+        if (failures.hidden) {
+            failures.open = false;
+            failureList.replaceChildren();
+            shownFailures = null;
+        } else {
+            failureTitle.textContent = '실패·미번역 사유 보기 · ' + state.missing.length + '건';
+            renderFailures();
+        }
         retry.hidden = !state.missing?.length;
         retry.style.display = retry.hidden ? 'none' : '';
         selected.style.display = state.rows.length ? '' : 'none';
@@ -192,7 +238,7 @@ export function buildTranslateTab(ui) {
                     el('label', { class: 'wikt-check' }, cmpCb, cmpLabelText)),
                 runSum),
             el('div', { class: 'wikt-bar' }, undoBtn, stopBtn, runBtn)),
-        status,
+        status, failures,
         el('div', { class: 'wikt-row wikt-retry' }, retry, selected),
         ui.resultsSec,
         ui.wdSection,
@@ -270,8 +316,8 @@ export function buildTranslateTab(ui) {
         if (!state.data) await ui.loadBook();
         const fields = keyFields(s.includeSecondary);
         const chosen = new Set(state.rows.filter(r => r.checked !== false).map(r => r.uid));
-        // Optional fourth field records the actual batch size. Old three-field caches still work.
-        const missing = new Map((state.missing || []).map(([uid, l, word, size]) => [JSON.stringify([uid, l, word]), size]));
+        // The first three fields identify a target. Older caches lack size and/or reason.
+        const missing = new Map((state.missing || []).map(item => [JSON.stringify(item.slice(0, 3)), item]));
         const retrySizes = action === 'missing' ? new Map() : null;
         const pendingIds = new Set((state.missing || []).map(item => item[0]));
         const typed = types.enabled();
@@ -296,7 +342,7 @@ export function buildTranslateTab(ui) {
                         if (alreadyInLang(k, l) || (action === 'missing' && !missing.has(JSON.stringify(tuple)))) continue;
                         if (retrySizes) {
                             const key = l + '\0' + idFor(e, k);
-                            const prior = missing.get(JSON.stringify(tuple));
+                            const prior = missing.get(JSON.stringify(tuple))?.[3];
                             if (prior) retrySizes.set(key, Math.min(prior, retrySizes.get(key) ?? Infinity));
                         }
                         jobs.push(tuple);
@@ -443,16 +489,19 @@ export function buildTranslateTab(ui) {
         }
 
         if (action === 'all') missing.clear();
+        const reasonFor = key => results.issues?.get(key)?.reason ||
+            (results.has(key) ? '미번역' : job.cancel ? '사용자 중지 · 미전송' : '미전송');
         const replaced = new Set();
         for (const tuple of jobs) {
             const [uid, l, word] = tuple;
             const key = JSON.stringify(tuple);
-            if (results.get(l + '\0' + idFor({ uid }, word))?.some(x => cleanResult(x))) {
+            const id = l + '\0' + idFor({ uid }, word);
+            if (results.get(id)?.some(x => cleanResult(x))) {
                 missing.delete(key);
                 replaced.add(uid);
-            } else missing.set(key, results.issues?.get(l + '\0' + idFor({ uid }, word))?.size);
+            } else missing.set(key, [...tuple, results.issues?.get(id)?.size ?? missing.get(key)?.[3] ?? null, reasonFor(id)]);
         }
-        state.missing = Array.from(missing, ([key, size]) => size ? [...JSON.parse(key), size] : JSON.parse(key));
+        state.missing = [...missing.values()];
         ui.showRetry();
         let completed = 0;
         const reasons = new Map();
@@ -460,7 +509,7 @@ export function buildTranslateTab(ui) {
         for (const [l, words] of need) for (const k of words.keys()) {
             const key = l + '\0' + k;
             if (results.get(key)?.some(x => cleanResult(x))) completed++;
-            else countIssue(aiMain ? results.issues?.get(key)?.reason || '미전송' : '미번역');
+            else countIssue(reasonFor(key));
             if (aiCompare && other && !other.get(key)?.length) countIssue('교차 비교 ' + (other.issues?.get(key)?.reason || '미전송'));
         }
         const detail = [...reasons].map(([reason, count]) => reason + ' ' + count).join(' · ');

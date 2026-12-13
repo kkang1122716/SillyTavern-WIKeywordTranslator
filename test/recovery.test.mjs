@@ -72,7 +72,7 @@ test('transient request error skips one chunk, authorization stops the rest',asy
     await assert.rejects(translate(20,out),/request/);
     assert.equal(calls,3);
     assert.ok(out.has('ko\0k5'));
-    assert.equal(out.issues.get('ko\0k10').reason,'요청 실패');
+    assert.equal(out.issues.get('ko\0k10').reason,'인증 실패 (401)');
     assert.ok(!out.issues.has('ko\0k15'));
 });
 

@@ -282,3 +282,75 @@
     white-space: normal;
     line-height: 1.4;
 }
+
+/* Keep translated words, source terms and review notes legible on both popup themes. */
+.wikt-root[data-wikt-theme="light"] {
+    --wikt-result-bg: #fff;
+    --wikt-result-fg: #212936;
+    --wikt-result-note: #404d5b;
+    --wikt-result-warning: #7b3907;
+    --wikt-result-wash: #fff6e6;
+    --wikt-result-ok: #146336;
+}
+.wikt-root[data-wikt-theme="dark"] {
+    --wikt-result-bg: #292b30;
+    --wikt-result-fg: #f4f5f7;
+    --wikt-result-note: #d2d7de;
+    --wikt-result-warning: #ffda95;
+    --wikt-result-wash: #392d21;
+    --wikt-result-ok: #9deaba;
+}
+.wikt-root .wikt-chip, .wikt-root .wikt-failure {
+    background: var(--wikt-result-bg, var(--wikt-card));
+    color: var(--wikt-result-fg, var(--SmartThemeBodyColor, inherit));
+    line-height: 1.5;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-shadow: none;
+    min-width: 0;
+}
+.wikt-root .wikt-chip.is-bad, .wikt-root .wikt-failure {
+    background: var(--wikt-result-wash, var(--wikt-card));
+    border-left: 3px solid var(--wikt-bad);
+}
+.wikt-root .wikt-chipmeta, .wikt-root .wikt-keys, .wikt-root .wikt-failure small,
+.wikt-root .wikt-chip .wikt-src, .wikt-root .wikt-chip .wikt-tag {
+    color: var(--wikt-result-note, inherit);
+    opacity: 1;
+}
+.wikt-root .wikt-chipmeta, .wikt-root .wikt-keys, .wikt-root .wikt-failure small { font-size: .94em; }
+.wikt-root .wikt-chip .wikt-bad, .wikt-root .wikt-failure .wikt-bad {
+    color: var(--wikt-result-warning, inherit);
+    font-weight: 600;
+}
+.wikt-root .wikt-chip .wikt-ok { color: var(--wikt-result-ok, inherit); }
+.wikt-root .wikt-chip .menu_button.wikt-swap, .wikt-root .wikt-failures .menu_button {
+    font-family: inherit;
+    font-size: .94em;
+    border: 1px solid var(--wikt-line);
+    border-radius: 6px;
+    color: inherit;
+    background: var(--wikt-result-bg, var(--wikt-card));
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    height: auto;
+    min-height: 30px;
+    cursor: pointer;
+}
+.wikt-root .wikt-chiphead .menu_button { margin-left: auto; }
+.wikt-root .wikt-chip .menu_button:hover { border-color: var(--wikt-accent); }
+.wikt-root .wikt-chiphead .wikt-inline-word {
+    flex: 1 1 8em;
+    min-width: 0;
+    margin: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--wikt-accent);
+    color: inherit;
+    background: var(--wikt-result-bg, var(--wikt-card));
+    font-size: 1em;
+}
+.wikt-failures > summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.wikt-failure-list { display: grid; gap: 5px; max-height: 40vh; overflow: auto; }
+.wikt-failure { display: flex; gap: 4px 12px; flex-wrap: wrap; padding: 8px 10px; border-radius: 6px; }
+.wikt-failure small { flex-basis: 100%; }

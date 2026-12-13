@@ -38,7 +38,7 @@ export async function freeTranslate(provider, texts, lang, progress, isCancelled
     if (cur.length) chunks.push(cur);
 
     let first = true;
-    const call = async (text) => {
+    const call = async (text, terms) => {
         if (!first) await waitForRequest(delay, isCancelled);
         if (isCancelled()) throw new Error('중지');
         first = false;
@@ -48,22 +48,26 @@ export async function freeTranslate(provider, texts, lang, progress, isCancelled
             console.warn('[WIKT] request failed, retrying once', e);
             await waitForRequest(Math.max(3000, delay * 4), isCancelled);
             if (isCancelled()) throw e;
-            return await freeTranslateOne(provider, text, lang);
+            try { return await freeTranslateOne(provider, text, lang); }
+            catch (error) {
+                out.issues = new Map(terms.map(t => [t, { reason: requestReason(error) }]));
+                throw error;
+            }
         }
     };
 
     for (const chunk of chunks) {
         if (isCancelled()) break;
         if (chunk.length === 1) {
-            out.set(chunk[0], [await call(chunk[0])]);
+            out.set(chunk[0], [await call(chunk[0], chunk)]);
         } else {
-            const lines = (await call(chunk.join('\n'))).split(/\r?\n/).filter((l) => l.trim() !== '');
+            const lines = (await call(chunk.join('\n'), chunk)).split(/\r?\n/).filter((l) => l.trim() !== '');
             if (lines.length === chunk.length) {
                 chunk.forEach((t, i) => out.set(t, [lines[i]]));
             } else {
                 for (const t of chunk) {
                     if (isCancelled()) break;
-                    out.set(t, [await call(t)]);
+                    out.set(t, [await call(t, [t])]);
                 }
             }
         }
@@ -84,6 +88,9 @@ export async function freeTranslateNeed(provider, need, progress, isCancelled, o
             for (const id of m.keys()) {
                 const v = part.get(sourceText(id));
                 if (v) out.set(`${l}\0${id}`, v);
+                else if (part.issues?.has(sourceText(id))) {
+                    (out.issues ??= new Map()).set(l + '\0' + id, part.issues.get(sourceText(id)));
+                }
             }
         }
     }
@@ -453,6 +460,25 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
     return { prompt, order };
 }
 
+// Persist only categories. Provider messages may contain private input or connection details.
+export function requestReason(error) {
+    if (rateDelay(error)) return '요청 제한';
+    for (let depth = 0; error && depth < 5; depth++, error = error.cause) {
+        const msg = String(error.message ?? error);
+        const status = Number(error.status ?? error.response?.status ?? msg.match(/(?:^|\b(?:HTTP|status(?: code)?)\s*[:=]?\s*)([45]\d\d)\b/i)?.[1]);
+        if (status === 401) return '인증 실패 (401)';
+        if (status === 403) return '접근 거부 (403)';
+        if (status === 402) return '결제 확인 필요 (402)';
+        if (status === 413) return '요청 용량 초과 (413)';
+        if (status === 408 || status === 504 || /timed?\s*out/i.test(msg)) return '응답 시간 초과';
+        if (status >= 500 && status < 600) return '서버 오류 (' + status + ')';
+        if (status >= 400 && status < 500) return '요청 거부 (' + status + ')';
+        if (/프로필을 찾지|connection manager is not available/i.test(msg)) return '연결 프로필 확인 필요';
+        if (/failed to fetch|network.?error|network request failed/i.test(msg)) return '네트워크 연결 실패';
+    }
+    return '요청 실패 (상세 정보 없음)';
+}
+
 function fatalRequest(error) {
     for (let depth = 0; error && depth < 5; depth++, error = error.cause) {
         if ([400, 401, 402, 403, 404, 422].includes(Number(error.status ?? error.response?.status))) return true;
@@ -488,7 +514,7 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
             json = await callAIJson(prompt, tokens, AI_SYSTEM, profileId);
         } catch (error) {
             const limited = rateDelay(error);
-            const reason = error?.issue || (limited ? '요청 제한' : '요청 실패');
+            const reason = ['빈 응답', '응답 잘림 의심', 'JSON 오류'].includes(error?.issue) ? error.issue : requestReason(error);
             for (const t of order) for (const l of targets) {
                 if (need.get(l).has(t)) issue(l + '\0' + t, reason);
             }
