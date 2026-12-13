@@ -236,6 +236,7 @@ export function buildResults(ui) {
     clearTransBtn.addEventListener('click', async () => {
         if (ui.blocked()) return;
         if (!await ui.dropCache('translate')) return;
+        ui.clearResponses();
         state.rows = []; state.missing = [];
         ui.renderPreview();
         ui.status.textContent = '저장된 번역 결과를 지웠어요.';

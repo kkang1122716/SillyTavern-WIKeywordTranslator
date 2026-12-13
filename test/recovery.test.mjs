@@ -97,3 +97,41 @@ test('large previews reuse settings and send only the selected context', () => {
     const keys = buildAIChunks(data, null, 'keywords');
     assert.ok(!buildAIPrompt(keys[0], ['ko'], null, 'keywords').prompt.includes('abcdefghij'));
 });
+
+test('numbering rules preserve repeated translations and missing IDs across entries', () => {
+    const groups = [{ entry: { uid: 1 }, texts: ['a', 'b'] }, { entry: { uid: 2 }, texts: ['c'] }];
+    for (const langs of [['ko'], ['ko', 'en']]) {
+        const { prompt, order } = buildAIPrompt(groups, langs);
+        assert.deepEqual(order, ['a', 'b', 'c']);
+        assert.match(prompt, /exactly 3 numbered top-level keys/);
+        assert.match(prompt, /Never skip, merge or renumber/);
+        assert.match(prompt, /using \[\] for the missing translation/);
+    }
+});
+
+test('report only problem batches without interpreting wrapped or partial answers', async () => {
+    const replies = ['{"translations":{"1":["private"]}}', '{"1":["cut"]', '{"1":["ok"]}'];
+    const details = [];
+    const plan = { ids:[''], limit:1, pauseUntil:0, stage:'AI 번역', onIssue: d => details.push(d) };
+    let calls = 0;
+    ctx.generateRaw = async () => replies[calls++];
+    const out = await aiTranslateNeed(need(11), () => {}, () => false, new Map(), null, 'keywords', null, plan);
+    assert.equal(calls, 3);
+    assert.deepEqual(details.map(d => d.index), [1, 2]);
+    assert.deepEqual(details.map(d => d.raw), replies.slice(0, 2));
+    assert.match(details[0].problems, /1\. k0 · ko · 번호 누락/);
+    assert.equal(details[1].problems, '응답 잘림 의심');
+    assert.deepEqual(out.get('ko\0k0'), []);
+    assert.deepEqual(out.get('ko\0k10'), ['ok']);
+    assert.ok(!JSON.stringify([...out.issues]).includes('private'));
+});
+
+test('do not expose provider errors as model replies', async () => {
+    ctx.generateRaw = async () => { throw new Error('private connection info'); };
+    const details = [];
+    await aiTranslateNeed(need(1), () => {}, () => false, new Map(), null, 'keywords', null,
+        { ids:[''], limit:1, pauseUntil:0, onIssue: d => details.push(d) });
+    assert.equal(details.length, 1);
+    assert.equal(details[0].raw, undefined);
+    assert.ok(!JSON.stringify(details).includes('private'));
+});

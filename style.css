@@ -324,7 +324,7 @@
     font-weight: 600;
 }
 .wikt-root .wikt-chip .wikt-ok { color: var(--wikt-result-ok, inherit); }
-.wikt-root .wikt-chip .menu_button.wikt-swap, .wikt-root .wikt-failures .menu_button {
+.wikt-root .wikt-chip .menu_button.wikt-swap, .wikt-root :is(.wikt-failures, .wikt-responses) .menu_button {
     font-family: inherit;
     font-size: .94em;
     border: 1px solid var(--wikt-line);
@@ -350,7 +350,16 @@
     background: var(--wikt-result-bg, var(--wikt-card));
     font-size: 1em;
 }
-.wikt-failures > summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+:is(.wikt-failures, .wikt-responses) > summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .wikt-failure-list { display: grid; gap: 5px; max-height: 40vh; overflow: auto; }
 .wikt-failure { display: flex; gap: 4px 12px; flex-wrap: wrap; padding: 8px 10px; border-radius: 6px; }
 .wikt-failure small { flex-basis: 100%; }
+
+.wikt-responses > div { display: grid; gap: 8px; min-width: 0; }
+.wikt-responses select { width: 100%; min-width: 0; }
+.wikt-responses pre {
+    margin: 0; padding: 10px; border: 1px solid var(--wikt-line); border-radius: 8px;
+    max-height: 40vh; min-width: 0; overflow: auto; white-space: pre-wrap;
+    overflow-wrap: anywhere; line-height: 1.55;
+    color: var(--wikt-result-fg, inherit); background: var(--wikt-result-bg, var(--wikt-card));
+}

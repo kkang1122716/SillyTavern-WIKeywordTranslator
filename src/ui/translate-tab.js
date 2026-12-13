@@ -6,6 +6,7 @@ import { snippetConfig, snippetLabel } from '../snippet.js';
 import { buildTypes } from './types.js';
 import { buildSnippetPicker } from './snippet-picker.js';
 import { flushCache, writeCache } from '../store.js';
+import { responseDetails, startDetails } from './response-details.js';
 import { makePlan } from '../parallel.js';
 import { getProfiles, aiTranslateList, aiTranslateNeed, buildAIChunks, buildAIPrompt, eachAdd, freeTranslate, freeTranslateNeed, isSuspicious, makeLinkContext, markInconsistent, markVariants, rosterLookup } from '../translate.js';
 import { checkSetting, fold, langChecks, radios, selectSetting, step } from './controls.js';
@@ -104,6 +105,7 @@ export function buildTranslateTab(ui) {
     ui.status = status;
     const retry = el('button', { type: 'button', class: 'menu_button', text: '실패·미번역만 재시도', onclick: () => run('missing') });
     const selected = el('button', { type: 'button', class: 'menu_button', text: '체크한 엔트리 재번역', onclick: () => run('selected') });
+    const responses = responseDetails(ui);
     const failureTitle = el('summary');
     const failureList = el('div', { class: 'wikt-failure-list' });
     const failures = el('details', { class: 'wikt-failures' }, failureTitle, failureList);
@@ -142,6 +144,7 @@ export function buildTranslateTab(ui) {
     }
     failures.ontoggle = renderFailures;
     ui.showRetry = () => {
+        ui.refreshResponses();
         failures.hidden = !state.missing?.length;
         if (failures.hidden) {
             failures.open = false;
@@ -238,7 +241,7 @@ export function buildTranslateTab(ui) {
                     el('label', { class: 'wikt-check' }, cmpCb, cmpLabelText)),
                 runSum),
             el('div', { class: 'wikt-bar' }, undoBtn, stopBtn, runBtn)),
-        status, failures,
+        status, failures, responses,
         el('div', { class: 'wikt-row wikt-retry' }, retry, selected),
         ui.resultsSec,
         ui.wdSection,
@@ -433,6 +436,12 @@ export function buildTranslateTab(ui) {
         const origin = ui.origin(typed) + (parallel ? ' · ' + parallel : '') + (typed ? ' · ' + typeSummary : '');
         const job = ui.beginJob('translate');
         const book = state.book, cache = state.cache;
+        const onIssue = startDetails(book);
+        ui.refreshResponses();
+        if (plan) {
+            plan.onIssue = onIssue;
+            plan.stage = aiCompare ? 'AI 교차 비교' : 'AI 번역';
+        }
         const isCancelled = ui.isCancelled;
         const results = new Map();
         let other = null;
@@ -454,6 +463,7 @@ export function buildTranslateTab(ui) {
                     const again = new Map();
                     await ui.gap('ai');
                     try {
+                        plan.stage = '본문 재확인';
                         await aiTranslateNeed(retry, ui.phase('헷갈린 키워드만 본문과 다시', nRetry), isCancelled, again, link, undefined, lookup, plan);
                     } finally {
                         // Keep the warning if any retried language still relies on the first answer.

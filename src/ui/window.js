@@ -223,6 +223,7 @@ export async function mountTranslator(presetBook, root, lifecycle) {
             clearInterval(timer);
             ui.setBusy(false);
             await ui.restoreFromCache();
+            ui.refreshResponses();
             target.textContent = job.text;
         };
         const timer = setInterval(tick, 500);

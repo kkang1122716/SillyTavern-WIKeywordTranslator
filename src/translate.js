@@ -133,8 +133,9 @@ function parseJsonLoose(s) {
     return JSON.parse(s.slice(a, b + 1));
 }
 
-export async function callAIJson(prompt, maxTokens, system, profileId) {
+export async function callAIJson(prompt, maxTokens, system, profileId, capture) {
     const raw = await callAI(prompt, maxTokens, system, profileId);
+    capture?.(raw);
     try { return parseJsonLoose(raw); }
     catch {
         const error = new Error('AI 응답 형식을 확인할 수 없어요.');
@@ -450,11 +451,12 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
         ...linkPart,
         ...(order.some(t => t.includes('\0')) ? ['같은 표기라도 번호별 엔트리의 인물·지명·개념과 문맥을 따로 판단해. 다른 뜻이면 참고 번역을 재사용하지 마.'] : []),
         '',
-        'Return one compact JSON object. Include each numbered keyword exactly once, 1 through ' + order.length + '. No prose or markdown.',
+        `Return one compact JSON object with exactly ${order.length} numbered top-level keys ("1" through "${order.length}"). No wrapper, prose or markdown.`,
+        'Keep the input numbers across entries. Never skip, merge or renumber items, even for synonyms or identical translations. Repeat the answer for each ID.',
         langs.length === 1
             ? `For ${langs[0]} use {"1":["..."]}. Each value is an array of 0-2 strings.`
             : 'Use an array of 0-2 strings per target language: ' + JSON.stringify({ 1: Object.fromEntries(langs.map(l => [l, ['...']])) }),
-        'Use [] if unsupported. For uncertain items add one top-level "unsure" array of item numbers. Omit it if empty.',
+        'Keep the ID even when no translation is supported, using [] for the missing translation. Only optional extra key: "unsure" (array of uncertain IDs).',
         ...lines,
     ].join('\n');
     return { prompt, order };
@@ -509,20 +511,26 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
         const issue = (key, reason) => {
             if (!out.get(key)?.length) out.issues.set(key, { reason, size: order.length });
         };
-        let json;
+        let json, raw;
+        const report = problems => plan.onIssue?.({
+            stage: plan.stage, index: i + 1, size: order.length, problems, raw,
+        });
         try {
-            json = await callAIJson(prompt, tokens, AI_SYSTEM, profileId);
+            json = await callAIJson(prompt, tokens, AI_SYSTEM, profileId, plan.onIssue ? text => { raw = text; } : null);
         } catch (error) {
             const limited = rateDelay(error);
             const reason = ['빈 응답', '응답 잘림 의심', 'JSON 오류'].includes(error?.issue) ? error.issue : requestReason(error);
             for (const t of order) for (const l of targets) {
                 if (need.get(l).has(t)) issue(l + '\0' + t, reason);
             }
+            // A rate limit may be resolved by the scheduler; no model reply to inspect.
+            if (!limited) report(reason);
             // Let the scheduler handle rate limits. Stop on configuration or authorization failures.
             if (limited || fatalRequest(error)) throw error;
             progress(order.length);
             return;
         }
+        const problems = [];
         const unsure = new Set(Array.isArray(json.unsure) ? json.unsure.map(Number) : []);
         order.forEach((t, j) => {
             const row = json[String(j + 1)];
@@ -537,8 +545,10 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
                 const values = Array.isArray(value) ? value : [value];
                 const arr = values.filter(v => typeof v === 'string').map(cleanResult).filter(Boolean).slice(0, 2);
                 if (!arr.length) {
-                    issue(key, row == null ? '번호 누락' : value === undefined ? '언어 키 누락' :
-                        values.length && values.some(v => typeof v !== 'string') ? '형식 오류' : '미번역');
+                    const reason = row == null ? '번호 누락' : value === undefined ? '언어 키 누락' :
+                        values.length && values.some(v => typeof v !== 'string') ? '형식 오류' : '미번역';
+                    issue(key, reason);
+                    if (plan.onIssue) problems.push(`${j + 1}. ${sourceText(t)} · ${l} · ${reason}`);
                     if (!out.has(key)) out.set(key, []);
                     continue;
                 }
@@ -555,6 +565,7 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
                 }
             }
         });
+        if (problems.length) report(problems.join('\n'));
         progress(order.length);
     });
     return out;

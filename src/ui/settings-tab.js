@@ -139,6 +139,7 @@ export function buildSettingsTab(ui) {
         el('small', { class: 'wikt-note', text: '결과에 채팅 이름·호칭, 등장 횟수와 설정 요약이 포함돼요. 끄면 새 결과는 현재 페이지 메모리에만 남아요. 전환하면 목록을 다시 불러오며 기존 서버 파일은 따로 삭제해야 해요.' }),
         el('div', { class: 'wikt-row' },
             clearButton('전체 결과 삭제', '현재 로어북과 저장 기록에서 찾은 번역·진단 결과를 삭제해요. 복구할 수 없어요.', async () => {
+                ui.clearResponses(true);
                 const failed = await clearAllResults(ui.books);
                 await ui.loadBook();
                 if (failed) toastr.warning('확인 또는 삭제 실패 ' + failed + '건');
