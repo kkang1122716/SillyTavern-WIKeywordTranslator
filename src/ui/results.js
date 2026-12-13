@@ -39,7 +39,7 @@ export function buildResults(ui) {
     }
 
     function renderChecks(adds, inp, onChange) {
-        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.alias);
+        const anyCheck = adds.some((a) => a.back != null || a.alt != null || a.hits != null || a.unsure || a.mismatch || a.variant || a.alias);
         if (!anyCheck) return null;
         const box = el('div', { class: 'wikt-checks' });
         const refreshWarn = () => { box.closest('.wikt-item')?.classList.toggle('has-warn', adds.some(isSuspicious)); updateResultCounts(); };
@@ -60,6 +60,7 @@ export function buildResults(ui) {
             const acts = [];
             if (a.hits != null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
             if (a.unsure && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: 'AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
+            if (a.variant && !a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: '같은 원어의 다른 엔트리 표기 · ' + a.variant + ' (다른 뜻일 수 있어요)' }));
             if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
             // back-translation belongs to the original text; hide it while a swapped value is shown
             if (a.back != null && a.orig == null) meta.push(el('span', { class: backOk(a) ? 'wikt-ok' : (bad ? 'wikt-bad' : 'wikt-src'), text: `역번역: ${a.back || '(없음)'}` }));

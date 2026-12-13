@@ -269,3 +269,16 @@
     .wikt-speed .wikt-setrow { grid-template-columns: 13.5em 6.5em minmax(0, 1fr); padding: 7px 0; }
     .wikt-speed .wikt-note { grid-column: auto; }
 }
+
+.wikt-root .wikt-retry .menu_button {
+    box-sizing: border-box;
+    flex: 0 0 auto;
+    width: max-content;
+    max-width: 100%;
+    min-height: 36px;
+    height: auto;
+    padding: 6px 12px;
+    word-break: keep-all;
+    white-space: normal;
+    line-height: 1.4;
+}

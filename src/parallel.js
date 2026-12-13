@@ -15,7 +15,7 @@ export function makePlan(s, profiles, notify = () => {}) {
     return { ids, names, limit, notify, owners: new Map(), pauseUntil: 0 };
 }
 
-function rateDelay(error) {
+export function rateDelay(error) {
     // ConnectionManagerRequestService wraps provider errors in Error.cause.
     let limited = false, delay = 3000;
     for (let depth = 0; error && depth < 5; depth++, error = error.cause) {
