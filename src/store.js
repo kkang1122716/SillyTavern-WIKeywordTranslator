@@ -302,9 +302,18 @@ export function startJob(book, kind) {
 }
 
 // ---------- saving keyword changes ----------
-function syncOriginal(data, uid, field, value) {
+function originalIndex(data) {
+    const index = new Map();
+    if (!Array.isArray(data.originalData?.entries)) return index;
+    for (const entry of data.originalData.entries) {
+        if (entry?.uid != null && !index.has(String(entry.uid))) index.set(String(entry.uid), entry);
+    }
+    return index;
+}
+
+function syncOriginal(index, uid, field, value) {
     const oKey = field === 'key' ? 'keys' : 'secondary_keys';
-    const o = data.originalData?.entries?.find?.((x) => x.uid == uid);
+    const o = index.get(String(uid));
     if (o) o[oKey] = [...value];
 }
 
@@ -323,9 +332,11 @@ async function saveBook(book, data) {
 export const applyOps = (book, ops) => serialize(() => apply(book, ops));
 async function apply(book, ops) {
     const c = ctx();
-    const data = structuredClone(await c.loadWorldInfo(book)); // fresh copy in case the editor changed it
+    const [fresh, file] = await Promise.all([c.loadWorldInfo(book), migrateHistory().then(() => readHistory(book))]);
+    const data = structuredClone(fresh); // fresh copy in case the editor changed it
     if (!data?.entries) throw new Error('로어북을 불러오지 못했어요.');
-    const record = await prepare(book, data);
+    const record = await ensureOriginals(book, data, file);
+    const originalEntries = originalIndex(data);
     const rec = { time: Date.now(), book, added: {}, removed: {}, ownership: {}, empty: [] };
     const langs = new Map();
     let added = 0, removed = 0, kept = 0;
@@ -354,7 +365,7 @@ async function apply(book, ops) {
             (rec.ownership[uid] ??= []).push([f, k, mine[k]]);
         }
         e[f] = next;
-        syncOriginal(data, uid, f, e[f]);
+        syncOriginal(originalEntries, uid, f, e[f]);
         if (gone.length) { (rec.removed[uid] ??= {})[f] = gone; removed += gone.length; }
         if (addNow.length) { (rec.added[uid] ??= {})[f] = addNow; added += addNow.length; }
     }
@@ -385,6 +396,7 @@ async function undo() {
     if (!data?.entries) { toastr.error(`로어북 "${rec.book}"을 찾지 못했어요. 기록을 유지했어요.`); return null; }
     const record = await prepare(rec.book, data);
     const originals = record.originals;
+    const originalEntries = originalIndex(data);
     const restore = {}, langs = new Map();
     let skipped = 0, changed = 0;
     const allowOriginalUndo = getSettings().allowOriginalUndo;
@@ -420,7 +432,7 @@ async function undo() {
             if (JSON.stringify(next) === JSON.stringify(e[f])) continue;
             changed++;
             e[f] = next;
-            syncOriginal(data, uid, f, next);
+            syncOriginal(originalEntries, uid, f, next);
         }
     }
     if (skipped && !await c.Popup.show.confirm('보호 또는 변경된 항목', '원본·마지막 키워드 또는 사라진 엔트리 ' + skipped + '건은 건너뛰고 이 기록을 처리할까요? 취소하면 기록이 유지돼요.')) return null;

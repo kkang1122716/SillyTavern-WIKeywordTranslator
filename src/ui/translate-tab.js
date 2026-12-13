@@ -557,8 +557,12 @@ export function buildTranslateTab(ui) {
                     }
                     seen.add(norm(t)); adds.push({ t, ...a });
                 };
-                // keyword-less entry: its title becomes a keyword too, next to the translations
-                if (f === 'key' && !hasKeywords(e)) for (const t of sourcesOf(e, f)) push(t, { src: t, lang: detectLang(t), alt: null });
+                // A title supplies input, not an additional output language. Keep titles
+                // already in a requested language because they skipped translation above.
+                if (f === 'key' && !hasKeywords(e)) for (const t of sourcesOf(e, f)) {
+                    const lang = langs.find(l => alreadyInLang(t, l));
+                    if (lang && !isRegexKey(t)) push(t, { src: t, lang, alt: null });
+                }
                 for (const kw of sourcesOf(e, f)) {
                     const src = String(kw).trim();
                     for (const l of langs) {

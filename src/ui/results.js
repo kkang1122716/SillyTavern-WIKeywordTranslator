@@ -25,6 +25,33 @@ export function keywordSlot(value, word) {
     };
 }
 
+// Bound the live DOM by both entry and keyword count. Each field keeps its
+// complete editable value even when its individual cards span several pages.
+const FIELD_LIMIT = 32;
+export function resultPages(rows) {
+    const pages = [];
+    let page = [], cost = 0;
+    for (const row of rows) {
+        const n = Object.values(row.adds).reduce((sum, list) => sum + Math.min(FIELD_LIMIT, list.length), 0);
+        if (page.length && (page.length >= 40 || cost + n > 64)) {
+            pages.push(page);
+            page = [];
+            cost = 0;
+        }
+        page.push(row);
+        cost += n;
+    }
+    if (page.length) pages.push(page);
+    return pages;
+}
+
+function pager(label, count, page, go) {
+    const button = (text, to) => el('button', { type: 'button', class: 'menu_button wikt-swap',
+        text, disabled: to < 0 || to >= count, onclick: () => go(to) });
+    return el('div', { class: 'wikt-pager' }, button('이전', page - 1),
+        el('span', { text: label + ' ' + (page + 1) + ' / ' + count }), button('다음', page + 1));
+}
+
 export function buildResults(ui) {
     const { s, state } = ui;
     const preview = el('div', { class: 'wikt-preview' });
@@ -124,7 +151,7 @@ export function buildResults(ui) {
             if (a.hits != null && a.orig == null) meta.push(el('span', { class: a.hits ? 'wikt-ok' : 'wikt-src', text: `채팅 ${a.hits}회` }));
             if (a.unsure && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: 'AI가 확신 못함 — 후보 중 맞는 것만 남기세요' }));
             if (a.variant && !a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: '같은 원어의 다른 엔트리 표기 · ' + a.variant + ' (다른 뜻일 수 있어요)' }));
-            if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `연결 불일치: ${a.mismatch} (둘 중 하나가 틀렸을 수 있어요)` }));
+            if (a.mismatch && a.orig == null) meta.push(el('span', { class: 'wikt-bad', text: `표기 비교 · ${a.mismatch} (의역이면 달라도 괜찮아요)` }));
             // back-translation belongs to the original text; hide it while a swapped value is shown
             if (a.back != null && a.orig == null) meta.push(el('span', { class: backOk(a) ? 'wikt-ok' : (bad ? 'wikt-bad' : 'wikt-src'), text: `역번역: ${a.back || '(없음)'}` }));
             let chip;
@@ -148,7 +175,16 @@ export function buildResults(ui) {
                 acts.length ? el('div', { class: 'wikt-chipacts' }, acts) : null);
             return chip;
         };
-        for (const a of adds) box.append(makeChip(a));
+        const count = Math.ceil(adds.length / FIELD_LIMIT);
+        function show(page) {
+            const fragment = document.createDocumentFragment();
+            if (count > 1) fragment.append(pager('키워드', count, page, show));
+            for (const a of adds.slice(page * FIELD_LIMIT, (page + 1) * FIELD_LIMIT)) fragment.append(makeChip(a));
+            if (count > 1) fragment.append(pager('키워드', count, page, show));
+            box.replaceChildren(fragment);
+            if (box.isConnected) box.scrollIntoView({ block: 'start' });
+        }
+        show(0);
         return box;
     }
 
@@ -169,23 +205,30 @@ export function buildResults(ui) {
         });
         preview.append(el('label', { class: 'wikt-master' }, master, ' 전체 체크 (숨겨진 결과 포함)'));
         const visible = filterWarn.checked ? state.rows.filter(hasWarning) : state.rows;
-        let rendered = 0;
-        const more = el('button', { type: 'button', class: 'menu_button', onclick: nextPage });
-        function nextPage() {
-            more.remove();
-            for (const row of visible.slice(rendered, rendered + 40)) renderRow(row);
-            rendered += 40;
-            if (visible.length > rendered) {
-                more.textContent = '더 보기 · 남은 엔트리 ' + (visible.length - rendered);
-                preview.append(more);
-            }
+        const pages = resultPages(visible);
+        const panel = el('div', { class: 'wikt-preview-page' });
+        let current = [];
+        function show(page) {
+            for (const row of current) delete row.cb;
+            current = pages[page];
+            const fragment = document.createDocumentFragment();
+            if (pages.length > 1) fragment.append(pager('결과', pages.length, page, show));
+            for (const row of current) fragment.append(renderRow(row));
+            if (pages.length > 1) fragment.append(pager('결과', pages.length, page, show));
+            panel.replaceChildren(fragment);
+            if (panel.isConnected) preview.scrollIntoView({ block: 'start' });
         }
-        nextPage();
+        if (pages.length) show(0);
+        preview.append(panel);
         updateResultCounts();
         function renderRow(r) {
             const e = state.data.entries[r.uid];
             const cb = el('input', { type: 'checkbox', checked: r.checked !== false });
-            cb.addEventListener('change', () => { r.checked = cb.checked; ui.persist('translate', r); });
+            cb.addEventListener('change', () => {
+                r.checked = cb.checked;
+                master.checked = cb.checked && state.rows.every(row => row.checked !== false);
+                ui.persist('translate', r);
+            });
             r.cb = cb;
             const item = el('div', { class: 'wikt-item' },
                 el('label', { class: 'wikt-itemhead' }, cb, el('b', { text: r.title })),
@@ -200,7 +243,7 @@ export function buildResults(ui) {
                 item.append(checks);
             }
             if (hasWarning(r)) item.classList.add('has-warn');
-            preview.append(item);
+            return item;
         }
 
     };
@@ -216,11 +259,12 @@ export function buildResults(ui) {
             : mode === 'snippet' ? `AI가 읽은 본문 (${snippetLabel(cfg)})`
                 : mode === 'keywords' ? `본문 앞 ${n}자 · AI에게는 안 보냈어요`
                     : `본문 앞 ${n}자 · 번역기에는 안 보냈어요`;
-        const terms = [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
-            .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
+        let terms;
         const quote = el('div', { class: 'wikt-quote' });
         const short = mode === 'full' ? text.slice(0, r.seen.length) : mode === 'snippet' ? snippetOf(text, cfg) : text.slice(0, n);
         const show = (full) => {
+            terms ??= [...new Set([r.title, ...(e.key || []), ...Object.values(r.adds).flat().flatMap((a) => [a.src, a.t])]
+                .map((x) => String(x || '').trim()).filter((x) => x && x !== '본문' && !isRegexKey(x)))];
             quote.replaceChildren(...markTerms(full ? text : short, terms));
             if (!full && short.length < text.length) quote.append(' …');
         };
@@ -235,11 +279,21 @@ export function buildResults(ui) {
 
     clearTransBtn.addEventListener('click', async () => {
         if (ui.blocked()) return;
-        if (!await ui.dropCache('translate')) return;
-        ui.clearResponses();
-        state.rows = []; state.missing = [];
-        ui.renderPreview();
-        ui.status.textContent = '저장된 번역 결과를 지웠어요.';
+        ui.setBusy(true);
+        const label = clearTransBtn.lastElementChild;
+        label.textContent = '지우는 중…';
+        resultsSec.inert = true;
+        try {
+            if (!await ui.dropCache('translate')) return;
+            ui.clearResponses();
+            state.rows = []; state.missing = [];
+            ui.renderPreview();
+            ui.status.textContent = '저장된 번역 결과를 지웠어요.';
+        } finally {
+            label.textContent = '결과 지우기';
+            resultsSec.inert = false;
+            ui.setBusy(false);
+        }
     });
 
     applyBtn.addEventListener('click', async () => {
@@ -252,8 +306,13 @@ export function buildResults(ui) {
                 for (const k of splitInput(r.value?.[f] ?? adds.map(a => a.t).join(', '))) ops.push({ uid: r.uid, f, op: 'add', k, lang: langByWord.get(k) || detectLang(k) });
             }
         }
-        const hidden = state.rows.filter(row => row.checked !== false && !preview.contains(row.cb || null)).length;
-        if (hidden && !await ui.c.Popup.show.confirm('화면 밖 결과 포함', '현재 표시되지 않은 체크 항목 ' + hidden + '개 엔트리도 적용할까요?')) return;
+        const hidden = state.rows.filter(row => row.checked !== false &&
+            (!preview.contains(row.cb || null) || Object.values(row.adds).some(list => list.length > FIELD_LIMIT))).length;
+        if (hidden && !await ui.c.Popup.show.confirm('화면 밖 결과 포함', '체크한 엔트리 중 ' + hidden + '개에 다른 페이지의 결과가 있어요. 모두 포함해 적용할까요?')) return;
+        if (ui.blocked()) return;
+        const label = applyBtn.lastElementChild;
+        label.textContent = '적용 중…';
+        resultsSec.inert = true;
         await ui.applyChanges(ops, '추가할 키워드가 없어요.', '저장 실패', (res) => {
             if (!ui.toastAdded(res)) return;
             state.rows = state.rows.filter(row => row.checked === false);
@@ -263,6 +322,9 @@ export function buildResults(ui) {
             ui.renderPickList();
             ui.status.textContent = '적용 완료! 잘못됐으면 "마지막 작업 되돌리기"를 눌러주세요. (창을 닫거나 새로고침해도 돼요)';
             ui.refreshDiagBadge();
+        }).finally(() => {
+            resultsSec.inert = false;
+            label.textContent = '체크한 항목 적용';
         });
     });
 }

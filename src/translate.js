@@ -259,8 +259,8 @@ export function markInconsistent(rows, results, langs) {
                 const tl = tr(long, l), ts = tr(short, l);
                 if (!tl.length || !ts.length) continue;
                 if (tl.some((x) => ts.some((y) => norm(x).includes(norm(y))))) continue;
-                add(long, l, `"${short}" → ${ts.join('/')} 와 안 맞아요`);
-                add(short, l, `"${long}" → ${tl.join('/')} 와 안 맞아요`);
+                add(long, l, `"${short}" → ${ts.join('/')}`);
+                add(short, l, `"${long}" → ${tl.join('/')}`);
             }
         }
     }
