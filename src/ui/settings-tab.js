@@ -81,7 +81,7 @@ export function buildSettingsTab(ui) {
             rulesArea,
             el('div', { class: 'wikt-row' },
                 el('div', { class: 'menu_button', text: '기본값 복원', onclick: () => { rulesArea.value = DEFAULT_RULES; s.aiRules = ''; save(); } }),
-                el('small', { class: 'wikt-note', text: '대상 언어, 세계관 메모, JSON 응답 형식, 키워드 목록은 자동으로 붙어요.' }))),
+                el('small', { class: 'wikt-note', text: '선택한 언어별 지침, 켜 둔 자체 검수, 세계관 메모, JSON 형식과 키워드 목록은 자동으로 붙어요.' }))),
         el('h4', { text: '속도 · 묶음 (과부하/차단 방지)' }),
         ...speedRows,
         el('div', { class: 'wikt-row' }, el('div', { class: 'menu_button', text: '속도 설정 추천값으로 복원', onclick: restoreSpeed })),

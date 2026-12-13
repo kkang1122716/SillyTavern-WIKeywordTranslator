@@ -1,6 +1,6 @@
 // Translation: free translators (Google/Bing via ST server), AI requests and prompts,
 // links between entries, and the checks shown on results.
-import { AI_SYSTEM, DEFAULT_RULES, langEn } from './constants.js';
+import { AI_SYSTEM, DEFAULT_RULES, SELF_CHECK, TARGET_RULES, langEn } from './constants.js';
 import { snippetOf } from './snippet.js';
 import { clampInt, cleanResult, ctx, entryText, entryTitle, getSettings, isRegexKey, norm, normLoose, scriptOf, waitForRequest, speed } from './core.js';
 
@@ -373,7 +373,7 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
     }
     const linkPart = link ? [
         '',
-        'These entries belong to one connected lorebook. Use the overview and related entries to understand relationships, and keep shared parts consistent: if a related entry already has a translation (shown after →), reuse it inside compound names (e.g. 화산 → 华山 means 화산파 → 华山派, not 火山派).',
+        '연결 목록의 번역(→)은 같은 대상을 뜻하고 현재 엔트리와 모순되지 않을 때만 복합어에도 반영해.',
         '',
         'Lorebook overview (entry: keywords):',
         link.overview,
@@ -381,7 +381,9 @@ export function buildAIPrompt(groups, langs, link = null, mode = undefined) {
     const prompt = [
         `Target languages: ${langDesc}.`,
         '',
-        (s.aiRules || DEFAULT_RULES).trim(),
+        s.aiRules?.trim() || DEFAULT_RULES,
+        ...langs.map(l => TARGET_RULES[l]).filter(Boolean),
+        ...(s.aiSelfCheck ? [SELF_CHECK] : []),
         s.aiHint ? `\n세계관 메모: ${s.aiHint}` : '',
         ...linkPart,
         ...(order.some(t => t.includes('\0')) ? ['같은 표기라도 번호별 엔트리의 인물·지명·개념과 문맥을 따로 판단해. 다른 뜻이면 참고 번역을 재사용하지 마.'] : []),
@@ -414,13 +416,15 @@ export async function aiTranslateNeed(need, progress, isCancelled, out = new Map
             const row = json[String(j + 1)];
             if (!row || typeof row !== 'object') return;
             if (row.unsure === true || row.unsure === 'true') out.set(`?\0${t}`, true); // AI wasn't sure about this keyword
+            const uncertain = out.has(`?\0${t}`);
+            if (uncertain) link?.decided.delete(t);
             for (const l of langs) {
                 if (!need.get(l).has(t)) continue;
                 const v = row[l];
                 const arr = (Array.isArray(v) ? v : (v ? [v] : [])).map(String);
                 const key = l + '\0' + t;
                 out.set(key, [...new Set([...(out.get(key) || []), ...arr.map(cleanResult).filter(Boolean)])]);
-                if (link && arr.length) {
+                if (link && arr.length && !uncertain) {
                     const m = link.decided.get(t) ?? new Map();
                     m.set(l, arr.map(cleanResult).filter(Boolean));
                     link.decided.set(t, m);

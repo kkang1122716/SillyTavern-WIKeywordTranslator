@@ -75,6 +75,9 @@ export function buildTranslateTab(ui) {
         ui.renderPickList();
         ui.updateVisibility();
     });
+    const selfCheckBox = el('label', { class: 'wikt-check' }, checkSetting('aiSelfCheck', updateVisibility),
+        el('span', {}, el('span', { text: '출력 전 자체 검수' }),
+            el('small', { class: 'wikt-note', text: '같은 AI 요청에서 키워드 누락과 잘못된 후보를 점검해요. 검수 지침만큼 입력 토큰이 늘어요.' })));
     const separateCb = checkSetting('perEntry');
     const ctxBox = el('div', { class: 'wikt-ctxbox' },
         el('div', { class: 'wikt-label', text: 'AI에게 보낼 정보' }),
@@ -123,6 +126,7 @@ export function buildTranslateTab(ui) {
     const cheapOn = () => s.cheapRetry && s.aiContext !== 'keywords';
     ui.updateVisibility = () => {
         types.refresh();
+        selfCheckBox.style.display = aiTranslates() ? '' : 'none';
         separateCb.checked = types.enabled() || s.perEntry;
         separateCb.disabled = types.enabled();
         updateSummaries();
@@ -154,7 +158,7 @@ export function buildTranslateTab(ui) {
     function updateSummaries() {
         aiFoldSum.textContent = aiTranslates()
             ? [AI_CONTEXT_SHORT[s.aiContext] + snippetText(), cheapOn() ? '저렴하게(실험판)' : null,
-                `연결 고려 ${s.aiLinked ? '켬' : '끔'}`, s.aiHint.trim() ? '메모 있음' : null].filter(Boolean).join(' · ')
+                s.aiSelfCheck ? '자체 검수 켬' : null, `연결 고려 ${s.aiLinked ? '켬' : '끔'}`, s.aiHint.trim() ? '메모 있음' : null].filter(Boolean).join(' · ')
             : 'AI 번역이나 AI 교차 비교를 쓸 때만 적용돼요';
         verifyFoldSum.textContent = [s.verifyBack ? `역번역 ${s.backProvider === 'ai' ? 'AI' : '무료'}` : '역번역 끔',
             `교차 비교 ${s.verifyCompare ? '켬' : '끔'}`].join(' · ');
@@ -180,7 +184,7 @@ export function buildTranslateTab(ui) {
                 el('div', { class: 'wikt-chips' }, LANGS.map((l, i) => el('label', { class: 'wikt-chipsel' }, langBoxes[i], el('span', { text: l.label }))))),
             step(3, '어떻게 번역할까요',
                 el('div', { class: 'wikt-optcards', role: 'radiogroup', 'aria-label': '번역 방식' }, provCards),
-                fold('AI 옵션', aiFoldSum, types.box, ctxBox, hintBox, aiInfo)),
+                fold('AI 옵션', aiFoldSum, types.box, selfCheckBox, ctxBox, hintBox, aiInfo)),
             step(4, '확인하고 실행',
                 fold('검증', verifyFoldSum,
                     el('label', { class: 'wikt-check' }, backCb, el('span', { text: '역번역으로 확인' })), backSel,
@@ -341,6 +345,7 @@ export function buildTranslateTab(ui) {
             const cut = s.aiContext === 'full' && !s.splitFull ? targets.reduce((sum, e) => sum + Math.max(0, entryText(e).length - Math.max(1000, speed('aiChunkChars') - 2000)), 0) : 0;
             const matches = new Set(planned.flat().filter(g => g.roster).map(g => g.entry.uid)).size;
             const notice = (aiMain || aiCompare ? msg +
+                (s.aiSelfCheck ? '\n출력 전 자체 검수 포함' : '') +
                 (typed ? '\n' + typeSummary + ' · AI 엔트리별 구분 적용' : '') +
                 (lookup ? `\n명부 참고 #${reference.uid} · ${matches}개 엔트리에 일치하는 구절을 첨부해요. 주변 설명도 포함되니 전송 내용을 확인해 주세요.` : '') +
                 '\n보조 키워드 번역을 꺼도 참고 자료로 보낼 수 있어요.' +
@@ -376,10 +381,17 @@ export function buildTranslateTab(ui) {
                 }
                 const nRetry = [...retry.values()].reduce((a, m) => a + m.size, 0);
                 if (nRetry && !isCancelled()) {
-                    for (const m of retry.values()) for (const t of m.keys()) results.delete(`?\0${t}`);
                     const again = new Map();
                     await ui.gap('ai');
                     await aiTranslateNeed(retry, ui.phase('헷갈린 키워드만 본문과 다시', nRetry), isCancelled, again, link, undefined, lookup);
+                    // Keep the warning if any retried language still relies on the first answer.
+                    const unresolved = new Set();
+                    for (const [l, m] of retry) for (const t of m.keys()) {
+                        if (!again.get(`${l}\0${t}`)?.length) unresolved.add(t);
+                    }
+                    for (const m of retry.values()) for (const t of m.keys()) {
+                        if (!unresolved.has(t)) results.delete(`?\0${t}`);
+                    }
                     for (const [id, meta] of again.sent || []) results.sent.set(id, meta);
                     for (const [k, v] of again) if (k.startsWith('?\0') || (Array.isArray(v) && v.length)) results.set(k, v);
                 }
