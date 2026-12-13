@@ -367,3 +367,7 @@
 .wikt-preview-page { display: flex; flex-direction: column; gap: 8px; }
 .wikt-pager { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 8px; }
 .wikt-pager button:disabled { opacity: .5; cursor: default; }
+
+.wikt-type-row { padding: 5px 2px; border-bottom: 1px solid var(--wikt-line); }
+.wikt-type-row > span { flex: 1 1 11em; min-width: 0; overflow-wrap: anywhere; }
+.wikt-type-row small { display: block; font-size: .9em; }

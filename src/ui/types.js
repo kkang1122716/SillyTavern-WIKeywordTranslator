@@ -1,3 +1,4 @@
+import { analyzeEntry } from '../entry-types.js';
 import { el, entryTitle, norm } from '../core.js';
 import { ENTRY_RULE } from '../translate.js';
 
@@ -10,23 +11,7 @@ const defaults = {
     other: '',
 };
 
-// Inspect labels only. Ordinary mentions in prose are not type declarations.
-const patterns = [
-    ['world', /^(세계관|세계 설정|필수 설정|기본 설정|worldbuilding|world info|world setting|lore)/i],
-    ['faction', /^(세력|가문|문파|조직|길드|가족|faction|family|clan|guild|organization)/i],
-    ['place', /^(지역|장소|지명|도시|국가|region|place|location|city|country)/i],
-    ['person', /^(인물 프로필|인물|캐릭터|등장인물|프로필|npc|li|character|profile|person)/i],
-];
-export function classify(entry) {
-    for (const raw of [entry.comment, String(entry.content || '').slice(0, 250).trim().split('\n')[0]]) {
-        const head = String(raw || '').replace(/^[^\p{L}\p{N}]+/u, '');
-        for (const [type, pattern] of patterns) {
-            const prefix = head.match(pattern)?.[0];
-            if (prefix && !/^[\p{L}\p{N}]/u.test(head.slice(prefix.length))) return type;
-        }
-    }
-    return 'other';
-}
+export const classify = entry => analyzeEntry(entry).type;
 
 export function buildTypes(ui, usesAI) {
     const toggle = el('input', { type: 'checkbox' });
@@ -37,11 +22,31 @@ export function buildTypes(ui, usesAI) {
     const search = el('input', { class: 'text_pole', type: 'search', placeholder: '엔트리 제목 검색' });
     const list = el('div', { class: 'wikt-picklist' });
     const settings = el('details', {}, el('summary', { text: '유형별 지침과 번역 여부' }));
-    const review = el('details', {}, el('summary', { text: '자동 분류 확인·수정' }), search, list);
+    const statuses = { auto: '자동 분류', review: '확인 필요', unknown: '미분류', manual: '직접 지정' };
+    const filter = el('select', { class: 'text_pole', 'aria-label': '분류 상태' },
+        el('option', { value: '', text: '전체' }),
+        Object.entries(statuses).map(([value, text]) => el('option', { value, text })));
+    const review = el('details', {}, el('summary', { text: '자동 분류 확인·수정' }),
+        el('div', { class: 'wikt-row' }, filter, search), list);
     const panel = el('div', {}, counts, settings, review,
-        el('small', { class: 'wikt-note', text: '제목과 본문 첫 줄의 분류 표시를 기기에서 확인해요. AI는 같은 단어도 엔트리별로 번역하므로 비용이 늘 수 있어요. 유형과 지침은 이 창의 현재 로어북에만 적용돼요.' }));
+        el('small', { class: 'wikt-note', text: '분류는 기기에서만 해요. 확인 필요는 직접 지정하기 전까지 미분류로 처리해요. 선택은 이 창에서만 유지돼요. AI 번역은 같은 단어도 따로 요청해 비용이 늘 수 있어요.' }));
     const box = el('div', {}, el('label', { class: 'wikt-check' }, toggle, '엔트리 종류별 번역'), panel);
-    const typeOf = e => choices.get(String(e.uid)) || classify(e);
+    const cache = new WeakMap();
+    function analysis(e) {
+        if (!cache.has(e)) cache.set(e, analyzeEntry(e));
+        return cache.get(e);
+    }
+    const statusOf = e => choices.has(String(e.uid)) ? 'manual' : analysis(e).status;
+    const typeOf = e => choices.get(String(e.uid)) || analysis(e).type;
+    function updateCounts(entries) {
+        const n = { auto: 0, review: 0, unknown: 0, manual: 0 };
+        for (const e of entries) n[statusOf(e)]++;
+        counts.textContent = Object.entries(statuses).filter(([id]) => id !== 'manual' || n.manual)
+            .map(([id, name]) => name + ' ' + n[id]).join(' · ');
+        for (const opt of filter.options) {
+            opt.textContent = opt.value ? statuses[opt.value] + ' ' + n[opt.value] : '전체 ' + entries.length;
+        }
+    }
     const excluded = type => type === 'skip' || !rules[type].include.checked;
     const allowed = e => !enabled() || !excluded(typeOf(e));
     const decorate = e => {
@@ -63,26 +68,38 @@ export function buildTypes(ui, usesAI) {
     function renderList(entries) {
         list.replaceChildren();
         const q = norm(search.value);
-        const filtered = entries.filter(e => norm(entryTitle(e)).includes(q));
+        const filtered = entries.filter(e => (!filter.value || statusOf(e) === filter.value) && (!q || norm(entryTitle(e)).includes(q)));
+        if (!filtered.length) list.append(el('small', { text: '해당하는 엔트리가 없어요.' }));
         let cursor = 0;
         const more = el('button', { type: 'button', class: 'menu_button', text: '더 보기', onclick: next });
         function next() {
             more.remove();
             for (const e of filtered.slice(cursor, cursor + 30)) {
                 const id = String(e.uid);
+                const info = analysis(e);
+                const suggestion = info.candidates.map(t => labels[t]).join(' / ');
+                const autoLabel = info.status === 'unknown' ? '미분류' : statuses[info.status] + ' · ' + suggestion;
+                const note = el('small');
                 const select = el('select', { class: 'text_pole wikt-inline-select', 'aria-label': '유형 #' + id },
-                    el('option', { value: '', text: '자동 · ' + labels[classify(e)] }),
+                    el('option', { value: '', text: autoLabel }),
                     ...Object.entries(labels).map(([value, text]) => el('option', { value, text })),
                     el('option', { value: 'skip', text: '번역 제외' }));
                 select.value = choices.get(id) || '';
+                const explain = () => {
+                    note.textContent = (choices.has(id) ? '직접 지정' : info.reason) + (allowed(e) ? '' : ' · 번역 제외');
+                };
+                explain();
                 select.onchange = () => {
                     if (select.value) choices.set(id, select.value);
                     else choices.delete(id);
-                    counts.textContent = summarize(entries);
+                    explain();
+                    updateCounts(entries);
+                    if (filter.value && statusOf(e) !== filter.value) renderList(entries);
                     ui.refreshSnippet();
                     ui.updateTypeSummary();
                 };
-                list.append(el('label', { class: 'wikt-row' }, select, entryTitle(e)));
+                list.append(el('label', { class: 'wikt-row wikt-type-row' }, select,
+                    el('span', {}, el('b', { text: entryTitle(e) }), note)));
             }
             cursor += 30;
             if (cursor < filtered.length) list.append(more);
@@ -94,7 +111,7 @@ export function buildTypes(ui, usesAI) {
         panel.hidden = !enabled();
         if (!enabled()) return;
         const entries = ui.translateTargets();
-        counts.textContent = summarize(entries);
+        updateCounts(entries);
         if (review.open) renderList(entries);
     }
     for (const [type, label] of Object.entries(labels)) {
@@ -104,13 +121,13 @@ export function buildTypes(ui, usesAI) {
         settings.append(el('label', { class: 'wikt-check' }, include, label + ' 번역'), text);
     }
     toggle.onchange = () => ui.updateVisibility();
-    search.oninput = refresh;
+    filter.onchange = search.oninput = () => renderList(ui.translateTargets());
     review.ontoggle = refresh;
     ui.resetTypes = () => {
         toggle.checked = false;
         choices.clear();
         list.replaceChildren();
-        search.value = '';
+        search.value = filter.value = '';
         for (const [type, rule] of Object.entries(rules)) {
             rule.include.checked = type !== 'world';
             rule.text.value = defaults[type];
